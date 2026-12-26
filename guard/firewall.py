@@ -8,8 +8,10 @@ from ipaddress import ip_network
 from pathlib import PureWindowsPath
 from uuid import uuid4
 
+from .claude_packages import package_targets
 from .config import ANTHROPIC_CIDRS_V4, ANTHROPIC_CIDRS_V6, FIREWALL_GROUP, FIREWALL_PROFILE_KEYS
-from .sysutil import discover_claude_executables, get_physical_adapters, is_admin, ps_quote, run_ps, run_ps_json
+from .sysutil import (CLAUDE_DESKTOP_FILTER, discover_claude_executables, get_physical_adapters,
+                      is_admin, ps_quote, run_ps, run_ps_json)
 
 _ps_quote = ps_quote
 _ENFORCED = 1
@@ -32,6 +34,20 @@ class KillSwitchStatus:
     diagnostic: str = ""
     verified_rule_ids: list[str] = field(default_factory=list)
     missing_rule_specs: list[tuple[str, list[str], str]] = field(default_factory=list)
+    covered_apps: set[str] = field(default_factory=set)
+    pending_rule_specs: list[tuple[str, list[str], str]] = field(default_factory=list)
+    packages_known: bool = True
+
+    @property
+    def needs_maintenance(self) -> bool:
+        return (not self.error and not self.disabled_profiles and not self.local_rules_blocked_profiles
+                and bool(self.missing_rule_specs or self.pending_rule_specs))
+
+    def covers(self, paths: list[str]) -> bool:
+        verified = self.covered_apps
+        if not verified and self.active:
+            verified = {str(PureWindowsPath(p)).casefold() for p in self.claude_apps}
+        return all(str(PureWindowsPath(p)).casefold() in verified for p in paths)
 
 
 def _expected_scopes(apps: list[str]) -> list[tuple[str, list[str], str]]:
@@ -114,7 +130,8 @@ def _scope_key(program: str, addresses: list[str]) -> tuple[str, frozenset[str]]
     return str(PureWindowsPath(program)).casefold(), frozenset(_addresses(addresses))
 
 
-def _evaluate_rules(data: dict, adapters: list[str], apps: list[str]) -> KillSwitchStatus:
+def _evaluate_rules(data: dict, adapters: list[str], apps: list[str],
+                    pending_apps: list[str] | None = None) -> KillSwitchStatus:
     if "rules" not in data or "profiles" not in data:
         raise ValueError("缺少规则或防火墙档位")
     rules = _as_list(data["rules"])
@@ -145,11 +162,15 @@ def _evaluate_rules(data: dict, adapters: list[str], apps: list[str]) -> KillSwi
             first_rejection = f"{rule.get('name') or rule.get('id')}: {', '.join(reasons)}"
     verified_ids: list[str] = []
     missing: list[tuple[str, list[str], str]] = []
-    for scope in _expected_scopes(apps):
+    pending = []
+    optional = set(pending_apps or [])
+    for scope in _expected_scopes(apps + (pending_apps or [])):
         _, addresses, program = scope
         verified_id = effective_by_scope.get(_scope_key(program, addresses))
         if verified_id:
             verified_ids.append(verified_id)
+        elif program in optional:
+            pending.append(scope)
         else:
             missing.append(scope)
     return KillSwitchStatus(
@@ -159,6 +180,8 @@ def _evaluate_rules(data: dict, adapters: list[str], apps: list[str]) -> KillSwi
         missing_scopes=[label for label, _, _ in missing], claude_apps=list(apps), local_rules_blocked_profiles=blocked,
         diagnostic=f"规则被拒({first_rejection})" if missing and first_rejection else "",
         verified_rule_ids=verified_ids, missing_rule_specs=missing,
+        pending_rule_specs=pending,
+        covered_apps={app for app, addresses in effective_by_scope if addresses == {"any"} and app != "any"},
     )
 
 
@@ -181,13 +204,29 @@ def get_status(extra_claude_exes: list[str] | None = None) -> KillSwitchStatus:
         " local=@($a.LocalAddress);remote=@($a.RemoteAddress);interfaces=@($i.InterfaceAlias);"
         " program=[string]$p.Program;protocol=[string]$t.Protocol} });"
         "$categories = @(Get-NetConnectionProfile | ForEach-Object { [string]$_.NetworkCategory });"
-        "[pscustomobject]@{rules=$rules;profiles=$profiles;network_categories=$categories} | ConvertTo-Json -Depth 5 -Compress"
+        "try { $registered = @(Get-AppxPackage -Name Claude -ErrorAction Stop | "
+        "ForEach-Object { [string]$_.InstallLocation }) } catch { $registered = $null };"
+        # AppX 658 includes both package names. Use only as hints for existing siblings.
+        "$deferred = @(); if ($registered) { try { $deferred = @(Get-WinEvent -FilterHashtable "
+        "@{LogName='Microsoft-Windows-AppXDeploymentServer/Operational';Id=658} -MaxEvents 32 "
+        "-ErrorAction SilentlyContinue | ForEach-Object { $_.Properties.Value } | "
+        "Where-Object { $_ -is [string] -and $_ -like 'Claude_*' }) } catch {} };"
+        "$running = @(Get-Process -Name claude -ErrorAction SilentlyContinue | "
+        f"Where-Object {{ {CLAUDE_DESKTOP_FILTER} }} | Select-Object -ExpandProperty Path -Unique);"
+        "[pscustomobject]@{rules=$rules;profiles=$profiles;network_categories=$categories;"
+        "registered=$registered;running=$running;deferred=$deferred} | ConvertTo-Json -Depth 5 -Compress"
     )
     ok, data, error = run_ps_json(profiles_and_rules, timeout=18)
     if not ok or not isinstance(data, dict) or not adapters:
         return KillSwitchStatus(False, 0, False, [], adapters, [], error=error or "无法完整读取防火墙或物理网卡")
     try:
-        return _evaluate_rules(data, adapters, discover_claude_executables(extra_claude_exes))
+        apps, pending, known = package_targets(
+            data.get("registered"), _as_list(data.get("running")), discover_claude_executables(extra_claude_exes),
+            _as_list(data.get("deferred")),
+        )
+        status = _evaluate_rules(data, adapters, apps, pending)
+        status.packages_known = known
+        return status
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         return KillSwitchStatus(
             False, 0, False, [], adapters, [],
@@ -215,11 +254,13 @@ def disable_killswitch() -> tuple[bool, str]:
     return (False, error or out) if rc else (True, "已核对本程序的防火墙规则均已移除")
 
 
-def _poll_status(extra_claude_exes: list[str] | None) -> KillSwitchStatus:
+def _poll_status(extra_claude_exes: list[str] | None, *, pending: bool = False) -> KillSwitchStatus:
     """等待 ActiveStore 回读新规则，期间使用原有规则核对整体覆盖。"""
     status = get_status(extra_claude_exes)
     for _ in range(2):
-        if status.active or status.error or status.disabled_profiles or status.local_rules_blocked_profiles:
+        if status.error or status.disabled_profiles or status.local_rules_blocked_profiles:
+            break
+        if status.active and not (pending and status.pending_rule_specs):
             break
         time.sleep(0.25)
         status = get_status(extra_claude_exes)
@@ -235,21 +276,22 @@ def _coverage_error(status: KillSwitchStatus) -> str:
     return status.error or "；".join(issues) or "规则生效状态未通过验证"
 
 
-def enable_killswitch(extra_claude_exes: list[str] | None = None) -> tuple[bool, str]:
+def enable_killswitch(extra_claude_exes: list[str] | None = None, *, automatic: bool = False) -> tuple[bool, str]:
     if not is_admin():
         return False, "写入防火墙规则需要管理员权限"
 
     status = get_status(extra_claude_exes)
     if status.error or status.disabled_profiles or status.local_rules_blocked_profiles:
         return False, _coverage_error(status)
-    if status.active and status.rule_count == len(status.verified_rule_ids):
-        return True, f"现有 {status.rule_count} 条规则已通过验证"
-
-    if status.missing_rule_specs:
+    # Never roll back a verified repair to the current version if staging fails.
+    for pending in (False, True):
+        specs = status.pending_rule_specs if pending else status.missing_rule_specs
+        if not specs:
+            continue
         generation = f"ClaudeGuard-{uuid4().hex}-"
         interfaces = "@(" + ",".join(map(ps_quote, status.physical_adapters)) + ")"
         commands = ["$ErrorActionPreference='Stop'"]
-        for index, (label, addresses, program) in enumerate(status.missing_rule_specs, start=1):
+        for index, (label, addresses, program) in enumerate(specs, start=1):
             cmd = (
                 f"New-NetFirewallRule -Name {ps_quote(generation + str(index))} "
                 f"-DisplayName {ps_quote('ClaudeGuard - Block ' + label)} -Group {ps_quote(FIREWALL_GROUP)} "
@@ -263,19 +305,22 @@ def enable_killswitch(extra_claude_exes: list[str] | None = None) -> tuple[bool,
 
         rc, out, error = run_ps("; ".join(commands), timeout=30)
         if rc == 0:
-            status = _poll_status(extra_claude_exes)
-        if rc or not status.active:
+            status = _poll_status(extra_claude_exes, pending=pending)
+        if rc or not status.active or (pending and status.pending_rule_specs):
             cleanup, cleanup_out, cleanup_error = _remove_rules(f"$_.Name -like {ps_quote(generation + '*')}")
             suffix = f"；新规则清理失败：{cleanup_error or cleanup_out}" if cleanup else ""
             reason = (error or out or "Windows 未能创建规则") if rc else _coverage_error(status)
-            return False, f"防火墙规则更新失败，已保留旧规则：{reason}{suffix}"
+            stage = "新版规则预配置" if pending else "防火墙规则更新"
+            return False, f"{stage}失败，已保留旧规则：{reason}{suffix}"
 
     if not status.active or not status.verified_rule_ids:
         return False, _coverage_error(status)
+    if not status.packages_known:
+        return False, "无法核实 Claude 安装包注册状态，已保留原有规则。"
 
     # Windows may keep the older rule effective when a later rule has the same scope.
     # Keep the IDs actually verified in ActiveStore before removing anything redundant.
-    if status.rule_count > len(status.verified_rule_ids):
+    if not automatic and status.rule_count > len(status.verified_rule_ids):
         keep = "@(" + ",".join(map(ps_quote, status.verified_rule_ids)) + ")"
         cleanup, cleanup_out, cleanup_error = _remove_rules(f"$_.Name -notin {keep}")
         if cleanup:

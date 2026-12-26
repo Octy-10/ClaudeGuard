@@ -29,12 +29,13 @@
   const MASCOT_IDLE_MS = 90000;
 
   const statusTitles = { green: "防护正常", yellow: "有待处理的警告", red: "检测到防护异常" };
-  const CHECK_LEVELS = { FAIL: "异常", WARN: "警告", UNKNOWN: "未知", PASS: "通过" };
+  const CHECK_LEVELS = { FAIL: "异常", WARN: "警告", UNKNOWN: "未知", PASS: "通过", INFO: "参考" };
   const PROBE_PATH = "clash-probe-listener";
   const TUN_PATH = "system-tun";
   const protectionSwitches = ["swKillswitch", "swDns", "swWebrtc", "swIpv6"];
   const apiControls = {
-    run_doctor: ["btnDoctor"],
+    run_doctor: ["btnDoctor", "btnRecheck"],
+    repair_issues: ["btnDoctor", "btnRecheck", "btnEnableAll", "btnRescue", ...protectionSwitches],
     enable_all_protection: ["btnEnableAll", ...protectionSwitches],
     toggle_killswitch: ["swKillswitch", "btnEnableAll"],
     toggle_dns_lock: ["swDns", "btnEnableAll"],
@@ -44,6 +45,7 @@
     align_timezone: ["btnAlignTz", "btnRestoreTz"],
     restore_timezone: ["btnAlignTz", "btnRestoreTz"],
     kill_claude_app: ["btnKillClaude"],
+    launch_claude_app: ["btnLaunchClaude", "btnKillClaude"],
     toggle_alert_sound: ["swAlertSound"],
     toggle_auto_kill_claude: ["swAutoKill"],
     toggle_autostart: ["swAutostart"],
@@ -82,17 +84,29 @@
   function updatePendingControls() {
     const pendingIds = new Set([...state.pending].flatMap(method => apiControls[method] || []));
     const monitoring = Boolean(state.data?.config?.monitored_probe_ip);
+    const verifying = state.data?.starting || state.data?.pending_check;
     for (const id of controlledIds) {
       const el = $(id);
       if (!el) continue;
       const busy = pendingIds.has(id);
-      el.disabled = busy || (id === "btnLockIp" && (!state.data?.config || (!monitoring && !state.data?.report?.exit_info?.ip)));
+      el.disabled = busy || (Boolean(verifying) && (protectionSwitches.includes(id) || id === "btnDoctor" || id === "btnRecheck" || id === "btnAlignTz"))
+        || (id === "btnLockIp" && (!state.data?.config || (!monitoring && !state.data?.report?.exit_info?.ip)))
+        || (id === "btnLaunchClaude" && !state.data?.report?.states?.firewall_active);
       const sw = el.closest?.(".switch");
       if (sw) {
         sw.classList.toggle("is-loading", busy);
         sw.setAttribute("aria-busy", String(busy));
       }
     }
+    const repairing = state.pending.has("repair_issues");
+    const repairBlocked = Boolean(verifying || state.scanError || pendingIds.has("btnEnableAll") || pendingIds.has("btnDoctor") || state.pending.has("elevate"));
+    const batch = $("btnRepairAll");
+    const buttons = $("checkList").querySelectorAll(".repair-item");
+    batch.hidden = !buttons.length && !repairing;
+    batch.disabled = repairBlocked;
+    batch.textContent = repairing ? "修复并复检中…" : `一键修复（${buttons.length}）`;
+    for (const button of buttons) button.disabled = repairBlocked;
+    setText("btnRecheck", state.pending.has("run_doctor") ? "巡检中…" : "重新巡检");
     const saving = state.pending.has("toggle_ip_monitor");
     $("btnLockIp").setAttribute("aria-busy", String(saving));
     setText("btnLockIpLabel", saving ? "正在保存…" : monitoring ? "停止监控" : "开始监控");
@@ -104,6 +118,47 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  const regionNames = typeof Intl !== "undefined" && Intl.DisplayNames
+    ? new Intl.DisplayNames(["zh-CN"], { type: "region" })
+    : null;
+  const CITY_ZH = {
+    "Los Angeles": "洛杉矶", "Dallas": "达拉斯", "San Jose": "圣何塞", "New York": "纽约",
+    "Chicago": "芝加哥", "Seattle": "西雅图", "San Francisco": "旧金山", "Miami": "迈阿密",
+    "Atlanta": "亚特兰大", "Phoenix": "凤凰城", "Denver": "丹佛", "Ashburn": "阿什本",
+    "Houston": "休斯顿", "Austin": "奥斯汀", "Boston": "波士顿", "Washington": "华盛顿",
+    "Portland": "波特兰", "Las Vegas": "拉斯维加斯", "Santa Clara": "圣克拉拉",
+    "Fremont": "弗里蒙特", "Newark": "纽瓦克", "Tokyo": "东京", "Osaka": "大阪",
+    "Singapore": "新加坡", "Hong Kong": "香港", "Taipei": "台北", "Seoul": "首尔",
+    "London": "伦敦", "Frankfurt": "法兰克福", "Frankfurt am Main": "法兰克福",
+    "Amsterdam": "阿姆斯特丹", "Paris": "巴黎", "Zurich": "苏黎世", "Dublin": "都柏林",
+    "Stockholm": "斯德哥尔摩", "Warsaw": "华沙", "Madrid": "马德里", "Milan": "米兰",
+    "Sydney": "悉尼", "Melbourne": "墨尔本", "Toronto": "多伦多", "Vancouver": "温哥华",
+    "Montreal": "蒙特利尔", "Bangkok": "曼谷", "Ho Chi Minh City": "胡志明市",
+    "Kuala Lumpur": "吉隆坡", "Jakarta": "雅加达", "Manila": "马尼拉",
+    "Dubai": "迪拜", "Auckland": "奥克兰", "Sao Paulo": "圣保罗",
+  };
+  function formatCountryZh(code, fallback) {
+    const norm = String(code || "").trim().toUpperCase();
+    if (norm && regionNames) {
+      try {
+        const zh = regionNames.of(norm);
+        if (zh && zh !== norm) return zh;
+      } catch {}
+    }
+    return String(fallback || norm || "");
+  }
+  function formatLocationZh(code, country, city) {
+    const countryZh = formatCountryZh(code, country);
+    const rawCity = String(city || "").trim();
+    const cityZh = CITY_ZH[rawCity] || rawCity;
+    const parts = [];
+    if (countryZh) parts.push(countryZh);
+    if (cityZh && !countryZh.includes(cityZh) && !cityZh.includes(countryZh)) {
+      parts.push(cityZh);
+    }
+    return parts.join(" · ");
   }
 
   /* ------------------------------------------------------------------
@@ -279,7 +334,8 @@
   function renderOverviewStatus() {
     const report = state.data?.report;
     const { issue, totals } = summarizeChecks(report?.items || []);
-    const scanning = state.pending.has("run_doctor");
+    const pending = state.data?.pending_check;
+    const scanning = !state.scanError && (state.pending.has("run_doctor") || state.data?.starting || Boolean(pending));
     const showDiagnosis = Boolean(issue && !scanning && !state.scanError);
     state.primaryIssue = issue?.id || "";
     document.body.dataset.status = report?.overall || "loading";
@@ -289,14 +345,16 @@
     syncMascot();
 
     let title = "等待首次巡检";
-    let description = "巡检完成后会显示防护状态。";
+    const isMac = state.data?.platform === "macos";
+    let description = isMac ? "巡检完成后会显示网络状态。" : "巡检完成后会显示防护状态。";
     if (report) {
       title = issue?.level === "UNKNOWN" ? "部分状态待核实" : statusTitles[report.overall] || statusTitles.yellow;
+      if (isMac && report.overall === "red") title = "检测到网络异常";
       description = issue?.summary || (totals.length ? "所有检查项均已通过。" : "暂无可显示的检查结果。");
     }
     if (scanning) {
-      title = "正在巡检";
-      description = report ? "下方显示上次结果。" : "正在获取首次巡检结果。";
+      title = pending ? "正在重新核验" : "正在巡检";
+      description = pending || (report ? "下方显示上次结果。" : "正在获取首次巡检结果。");
     } else if (state.scanError) {
       title = "本次巡检失败";
       description = state.scanError;
@@ -331,18 +389,32 @@
   function render(payload) {
     if (!payload) return;
     state.data = payload;
+    if ("scan_error" in payload) state.scanError = payload.scan_error;
     const cfg = payload.config || {};
+    const isMac = payload.platform === "macos";
+    const canProtect = !isMac || payload.mac_installed;
+    document.body.dataset.platform = payload.platform || "windows";
+    document.body.dataset.macInstalled = String(Boolean(payload.mac_installed));
+    $("macProtectionNote").hidden = canProtect;
+    $("protectionControls").hidden = !canProtect;
+    $("btnEnableAll").hidden = !canProtect;
+    $("btnRescue").hidden = !canProtect;
+    $("btnLaunchClaude").hidden = !isMac || !canProtect;
+    setText("killswitchLabel", isMac ? "Claude Desktop 断网锁" : "防火墙断网锁");
+    if (isMac) $("killswitchHelp").dataset.tip = "启用网络扩展后，通过 Guard 启动 Claude Desktop。该应用的外部连接使用 Guard-Claude 本机代理。";
+    setText("scriptModalTitle", isMac ? "Clash 本机代理与出口检测脚本" : "Clash 全局分流覆写脚本（可选）");
+    setText("scriptStepTwo", isMac ? "切到规则模式，为 Guard-Probe 和 Guard-Claude 分别选择节点。" : "脚本会选择订阅的 AI 或主代理组，并添加 Claude 相关分流规则。");
+    setText("scriptStepThree", isMac ? "回到 Guard 启用断网锁，按系统提示批准网络扩展，然后点击「受保护地启动」。" : "在 Clash Verge 中按需开启 TUN，再回到 Claude Guard 点击「立即自检」。");
     renderLockState(cfg);
-    updatePendingControls();
     const totals = renderOverviewStatus();
 
     const ver = `v${payload.version || "1.0.0"}`;
     $("versionTag").textContent = `${ver} · 十月Archive`;
     if ($("aboutVersion")) $("aboutVersion").textContent = `${ver} · 本地透明网络环境防护工具`;
     const priv = $("privPill");
-    priv.textContent = payload.is_admin ? "管理员模式" : "只读模式 · 以管理员重启";
-    priv.disabled = payload.is_admin;
-    priv.title = payload.is_admin ? "当前可修改系统配置" : "修改系统配置需要管理员权限";
+    priv.textContent = isMac ? (canProtect ? "macOS · 按次授权" : "macOS · 只读诊断") : payload.is_admin ? "管理员模式" : "只读模式 · 以管理员重启";
+    priv.disabled = isMac || payload.is_admin;
+    priv.title = isMac ? "查看网络和出口状态" : payload.is_admin ? "当前可修改系统配置" : "修改系统配置需要管理员权限";
 
     renderLogs(payload.logs || []);
     renderUpdateState(payload.update, payload.update_progress);
@@ -356,11 +428,11 @@
     if (exitFlag) {
       exitFlag.hidden = !flagMarkup;
       exitFlag.innerHTML = flagMarkup;
-      exitFlag.title = [ex.country_code, ex.country].filter(Boolean).join(" ");
+      exitFlag.title = formatCountryZh(ex.country_code, ex.country);
     }
     $("exitIp").textContent = ex.ip || "未验证";
     $("exitPath").textContent = ex.path === PROBE_PATH
-      ? "Clash 回环体检 · Guard-Probe"
+      ? "Clash 回环体检通道"
       : ex.path === TUN_PATH
         ? "通用 TUN 通道"
         : "未验证";
@@ -368,11 +440,12 @@
     if (exitNote) {
       exitNote.textContent = ex.path === PROBE_PATH
         ? "通过 Clash Guard-Probe 回环通道核验"
-        : "通过当前活跃 TUN 通道实时核验";
+        : ex.path === TUN_PATH ? "探测连接经 TUN，桌面端连接见诊断" : "等待核实探测通道";
     }
     const cfgProbeBtn = $("btnConfigureProbe");
     if (cfgProbeBtn) {
-      cfgProbeBtn.hidden = !(payload.clash_dir_exists && !ex.ip && !report?.tun_up);
+      const clashActive = report?.items?.some(item => item.id === "clash_config");
+      cfgProbeBtn.hidden = !(payload.clash_dir_exists && !ex.ip && (isMac || (clashActive && !report.tun_up)));
     }
     const networkKind = ex.is_proxy === true ? "代理库" : ex.is_hosting === true ? "机房段" :
       ex.is_hosting === false ? "非机房" : "";
@@ -380,25 +453,27 @@
     $("exitAsnTag").textContent = networkProperty;
     $("exitAsnRow").hidden = !networkProperty;
     $("exitLoc").textContent = ex.ip
-      ? [ex.country_code, ex.country, ex.city].filter(Boolean).join(" · ")
+      ? formatLocationZh(ex.country_code, ex.country, ex.city)
       : ex.error || (report ? "暂无可用的出口结果" : "");
     $("exitIsp").textContent = ex.isp || "—";
-    $("exitTz").textContent = ex.timezone || "—";
+    $("exitTz").textContent = ex.timezone_label || ex.timezone || "—";
     const tunCheck = report?.items?.find(item => item.id === "tun");
     const tunKnown = Boolean(tunCheck && tunCheck.level !== "UNKNOWN");
     const tunOnline = Boolean(report?.tun_up);
-    $("tunState").dataset.level = !tunKnown ? "unknown" : tunOnline ? "online" : "offline";
-    $("tunState").textContent = !tunKnown ? "TUN 待确认" : tunOnline ? "TUN 在线" : "TUN 未就绪";
+    $("tunState").dataset.level = !tunKnown || (isMac && tunOnline) ? "unknown" : tunOnline ? "online" : "offline";
+    $("tunState").textContent = !tunKnown ? "TUN 待确认" : tunOnline ? (isMac ? "经 utun · 归属待确认" : "TUN 在线") : "TUN 未就绪";
 
     const st = report?.states || {};
     const firewallRules = st.firewall_rule_count || 0;
     const firewallKnown = Boolean(report && st.firewall_known !== false);
     const firewallPartial = Boolean(firewallRules && !st.firewall_active);
+    const firewallPending = st.firewall_active && st.firewall_pending_count;
     updateControlTile("killswitch", "swKillswitch", Boolean(st.firewall_active),
-      st.firewall_active ? `已验证 · ${firewallRules} 条拦截规则` :
+      firewallPending ? "当前已覆盖 · 新版待补齐" :
+      st.firewall_active ? (isMac ? "网络扩展已启用" : `已验证 · ${st.firewall_verified_count ?? firewallRules} 条拦截规则`) :
         !firewallKnown ? "状态未知" : firewallPartial ? "规则覆盖不完整 · 开启可自动补全" : "未开启防直连规则"
     );
-    document.querySelector('[data-ctrl="killswitch"]')?.classList.toggle("is-warn", firewallPartial);
+    document.querySelector('[data-ctrl="killswitch"]')?.classList.toggle("is-warn", Boolean(firewallPartial || firewallPending));
     updateControlTile("dns", "swDns", Boolean(st.dns_locked),
       st.dns_locked ? "已锁定 · " + (st.dns_summary || "1.1.1.1, 8.8.8.8") : st.dns_summary || "待确认"
     );
@@ -407,32 +482,36 @@
     );
     updateControlTile("ipv6", "swIpv6", Boolean(st.ipv6_physical_disabled),
       st.ipv6_physical_disabled
-        ? (st.ipv6_leaked_ip ? "物理已关 · 代理仍透出 IPv6" : "全部物理网卡已禁用")
+        ? (st.ipv6_exit_ip ? "物理已关 · 探测出口使用 IPv6" : "全部物理网卡已禁用")
         : st.ipv6_physical_disabled === false ? "存在物理网卡开启 IPv6" : "物理网卡状态未知"
     );
 
     const tzTile = document.querySelector('[data-ctrl="timezone"]');
     if (tzTile) tzTile.classList.toggle("is-active", Boolean(st.timezone_matched));
-    $("ctrlTzSub").textContent = st.timezone_current
-      ? (st.timezone_matched ? `已一致 · ${st.timezone_current}` : `本机 ${st.timezone_current}`)
+    const tzLabel = st.timezone_current_label || st.timezone_current;
+    $("ctrlTzSub").textContent = tzLabel
+      ? (st.timezone_matched ? `已一致 · ${tzLabel}` : `本机 ${tzLabel}`)
       : "未知";
 
     const claudeCount = Number(st.claude_proc_count || 0);
     const claudeTile = document.querySelector('[data-ctrl="claude_proc"]');
     if (claudeTile) claudeTile.classList.toggle("is-active", claudeCount === 0);
-    $("ctrlClaudeSub").textContent = claudeCount > 0 ? `运行中：${claudeCount} 个进程` : report ? "未运行" : "待确认";
+    const processCheck = report?.items?.find(item => item.id === "processes");
+    $("ctrlClaudeSub").textContent = claudeCount > 0 ? `运行中：${claudeCount} 个进程` : report && processCheck?.level !== "UNKNOWN" ? "未运行" : "待确认";
 
     // 实时守护
     const fastSec = Number(cfg.fast_watch_interval_sec || 3);
     const fullSec = Number(cfg.poll_interval_sec || 60);
+    if (isMac) $("watchHelp").dataset.tip = "窗口最小化后继续巡检。菜单栏显示巡检状态，开启提示音后可听到异常提示。";
     $("watchMeta").textContent = `${fastSec} 秒本地快检 · ${fullSec} 秒出口巡检`;
     const intervalEl = $("interval");
-    if (intervalEl) intervalEl.textContent = `${fastSec}s 本地快检 · ${fullSec}s 出口巡检`;
+    if (intervalEl) intervalEl.textContent = `${fastSec} 秒本地快检 · ${fullSec} 秒出口巡检`;
     updateGuardianTile("alert_sound", "swAlertSound", cfg.alert_sound !== false);
     updateGuardianTile("auto_kill", "swAutoKill", Boolean(cfg.auto_kill_claude_on_critical));
     updateGuardianTile("autostart", "swAutostart", Boolean(payload.autostart_enabled));
 
     renderChecks(report?.items || [], totals);
+    updatePendingControls();
   }
 
   function renderLockState(cfg) {
@@ -460,9 +539,43 @@
     if (subNode) subNode.textContent = subtitle;
   }
 
+  const manualHints = {
+    tun: "在当前使用的代理客户端检查 TUN、自动路由及目标分流，再重新巡检。",
+    clash_config: "在 Clash Verge 中核对正在使用的配置和 TUN 设置，保存并重新加载后复检。",
+    conflicts: "核对下列进程或服务，确认用途后退出不需要的客户端，再重新巡检。",
+    exit_ip: "核对当前节点和分流规则。确认出口变化符合预期后，再到总览更新监控基线。",
+    connections: "检查断网锁与代理路由，重新连接 Claude Desktop 后复检。",
+    dns_lock: "检查物理网卡连接状态，再重新巡检。",
+    ipv6: "核对 TUN 和探测路径，出口使用 IPv6 本身无法证明直连。",
+    webrtc: "确认已安装支持检测的浏览器，再重新巡检。",
+  };
+
+  function canRepair(item) {
+    return state.data?.platform === "windows" && item.repair && ["FAIL", "WARN"].includes(item.level);
+  }
+
+  async function repairIssues(items) {
+    if (!items.length) return;
+    if (!state.data?.is_admin) {
+      if (await showConfirm("修复需要管理员权限", "重启后请回到诊断页，重新选择需要修复的项目。", "以管理员身份重启")) {
+        await callApi("elevate");
+      }
+      return;
+    }
+    const changes = items.map(item => "• " + item.repair);
+    if (items.some(item => ["dns_lock", "ipv6"].includes(item.id))) {
+      changes.push("网卡设置会先备份。网络可能短暂中断，内网服务可能受影响。");
+    }
+    changes.push("仅执行以上改动，完成后自动复检。");
+    if (await showConfirm(`修复所选 ${items.length} 项？`, changes.join("\n"), "确认修复")) {
+      await callApi("repair_issues", items.map(item => item.id));
+    }
+  }
+
   function renderChecks(items, totals) {
     $("diagnosticTotals").textContent = totals.map(([, label]) => label).join(" · ");
     const container = $("checkList");
+    const focusRepair = document.activeElement?.matches(".repair-item");
     const focusedId = container.contains(document.activeElement)
       ? document.activeElement.closest(".check-item")?.dataset.checkId
       : null;
@@ -470,7 +583,11 @@
 
     const ordered = Object.keys(CHECK_LEVELS).flatMap(level => items.filter(item => item.level === level));
     for (const item of ordered) {
-      const hasDetail = Boolean(item.detail);
+      const repairable = canRepair(item);
+      const manual = state.data?.platform === "windows" && ["WARN", "FAIL", "UNKNOWN"].includes(item.level)
+        && !repairable && manualHints[item.id];
+      const detail = [item.detail, repairable && item.repair, manual && "处理建议：" + manual].filter(Boolean).join("\n");
+      const hasDetail = Boolean(detail);
       const isExpanded = state.expandedIds.get(item.id) ?? (item.level === "FAIL" && hasDetail);
       const el = document.createElement("div");
       el.dataset.checkId = item.id;
@@ -482,18 +599,22 @@
           <span class="check-summary" title="${escapeHtml(item.summary)}">${escapeHtml(item.summary)}</span>
           ${hasDetail ? `<svg class="check-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>` : `<span></span>`}
         </${hasDetail ? "button" : "div"}>
-        ${hasDetail ? `<div class="check-detail">${escapeHtml(item.detail)}</div>` : ""}
+        ${repairable ? `<button type="button" class="btn btn-secondary repair-item" aria-label="修复${escapeHtml(item.name)}">修复</button>` : ""}
+        ${hasDetail ? `<div class="check-detail">${escapeHtml(detail)}</div>` : ""}
       `;
       if (hasDetail) {
-        el.querySelector("button").addEventListener("click", (event) => {
+        el.querySelector(".check-row").addEventListener("click", (event) => {
           const next = !el.classList.contains("expanded");
           el.classList.toggle("expanded", next);
           event.currentTarget.setAttribute("aria-expanded", String(next));
           state.expandedIds.set(item.id, next);
         });
       }
+      if (repairable) el.querySelector(".repair-item").addEventListener("click", () => repairIssues([item]));
       container.appendChild(el);
-      if (hasDetail && el.dataset.checkId === focusedId) el.querySelector("button").focus({ preventScroll: true });
+      if (hasDetail && el.dataset.checkId === focusedId) {
+        el.querySelector(focusRepair && repairable ? ".repair-item" : ".check-row").focus({ preventScroll: true });
+      }
     }
   }
 
@@ -504,7 +625,7 @@
     if (!p) return;
     const purityMeta = $("purityMeta");
     const purityFlag = p.ip && window.renderCountryFlag ? window.renderCountryFlag(p.country_code) : "";
-    const locText = [p.country_code, p.country, p.city].filter(Boolean).join(" ");
+    const locText = formatLocationZh(p.country_code, p.country, p.city);
     const ipText = `出口 IP ${p.ip || "—"}${locText ? " · " + locText : ""}`;
     if (purityFlag) {
       purityMeta.innerHTML = `<span class="country-flag is-sm" aria-hidden="true">${purityFlag}</span><span>${escapeHtml(ipText)}</span>`;
@@ -530,7 +651,7 @@
     const resCard = p.is_residential === true && p.is_hosting !== true
       ? { cls: "pass", val: "原生住宅家宽", sub: "IPPure 标记为住宅网络" }
       : (p.is_residential === false || p.is_hosting === true
-        ? { cls: "warn", val: "机房 / 数据中心", sub: "Hosting / IDC 网段" }
+        ? { cls: "warn", val: "机房 / 数据中心", sub: "托管机房 / 数据中心网段" }
         : { cls: "", val: "待确认", sub: "暂无明确住宅标记" });
 
     const nativeCard = p.is_broadcast === false
@@ -545,12 +666,18 @@
         ? { cls: "pass", val: "未命中代理库", sub: "数据源无代理标记" }
         : { cls: "", val: "未知", sub: "当前数据源无该属性" });
 
-    const exitChannel = state.data?.report?.exit_info?.path === PROBE_PATH ? "Guard-Probe" : "通用 TUN";
+    const current = state.data?.report?.exit_info;
+    const stale = !current?.ip || current.ip !== p.ip || current.path !== p.path;
+    const exitChannel = p.path === PROBE_PATH ? "Clash 回环体检" : p.path === TUN_PATH ? "通用 TUN" : "未核实";
+    if (stale) {
+      $("purityVerdictTitle").textContent = "历史体检结果";
+      $("purityVerdictDetail").textContent = "当前出口或通道与这次体检不一致，或尚未核实。请重新体检。";
+    }
     const cards = [
       { k: "网络类型", ...resCard },
       { k: "IP 归属属性", ...nativeCard },
       { k: "匿名 / 代理库", ...proxyCard },
-      { k: "探测通道", cls: "pass", val: exitChannel, sub: "已同步当前节点出口结果" },
+      { k: "探测通道", cls: stale ? "warn" : "pass", val: exitChannel, sub: stale ? "历史样本，当前出口待核对" : "与最近巡检的出口一致" },
     ];
     $("purityAttrGrid").innerHTML = cards
       .map(
@@ -608,6 +735,7 @@
 
     // 1. 正在执行的即时任务优先级最高（逐项区分语义，避免误显示「执行配置中」）
     if (state.purityRunning) return { key: "searching", label: "联网体检中" };
+    if (state.pending.has("repair_issues")) return { key: "working", label: "修复复检中" };
     if (state.pending.has("run_doctor")) return { key: "scanning", label: "巡检扫描中" };
     if (state.pending.has("check_update")) return { key: "searching", label: "检查更新中" };
     if (state.pending.has("install_update")) return { key: "working", label: "下载更新中" };
@@ -793,7 +921,7 @@
     const menuBadge = $("menuUpdateBadge");
     if (menuBadge) {
       menuBadge.hidden = !avail;
-      menuBadge.textContent = verLabel || "NEW";
+      menuBadge.textContent = verLabel || "新版";
     }
 
     const curVer = String(update?.current_version || state.data?.version || "—").replace(/^v/i, "");
@@ -836,7 +964,7 @@
         ? "更新中…"
         : avail && !canSelf
           ? "源码模式请手动下载"
-          : "一键更新并重启";
+          : state.data?.platform === "macos" ? "下载签名安装包" : "一键更新并重启";
     }
   }
 
@@ -854,9 +982,14 @@
       .join("") || '<p class="empty">等待首条记录</p>';
   }
 
+  let pageReady = false;
   function renderApiState(payload) {
     try {
       render(payload);
+      if (!pageReady) {
+        window.pywebview?.api?.page_ready?.();
+        pageReady = true;
+      }
     } catch (err) {
       console.error("无法渲染桌面状态", err);
       toast("界面刷新失败，可退出 Claude Guard 后重新打开。", "error");
@@ -904,7 +1037,11 @@
           else if (res.update?.available) flashMascot("done", "发现新版本", 3000);
           else flashMascot("done", "已是最新版", 2600);
         } else if (method === "install_update") {
-          flashMascot(res.ok === false ? "error" : "done", res.ok === false ? "更新未完成" : "即将重启更新", 2800);
+          flashMascot(res.ok === false ? "error" : "done", res.ok === false ? "更新未完成" : state.data?.platform === "macos" ? "已打开下载" : "即将重启更新", 2800);
+        } else if (method === "toggle_webrtc" && state.data?.platform === "macos") {
+          flashMascot(res.ok === false ? "error" : "done", res.ok === false ? "无法打开配置" : "请在系统设置确认", 2800);
+        } else if (method === "repair_issues") {
+          flashMascot(res.ok ? "done" : "error", res.ok ? "修复已复检" : "请核对诊断", 2800);
         } else if (method === "run_rescue") {
           flashMascot(res.ok === false ? "error" : "done", res.ok === false ? "恢复未完成" : "已恢复默认", 2800);
         } else if (method === "kill_claude_app") {
@@ -951,6 +1088,8 @@
     });
     $("btnRunPurity").addEventListener("click", () => runPurityCheck());
     $("btnDoctor").addEventListener("click", () => callApi("run_doctor"));
+    $("btnRecheck").addEventListener("click", () => callApi("run_doctor"));
+    $("btnRepairAll").addEventListener("click", () => repairIssues((state.data?.report?.items || []).filter(canRepair)));
     $("btnViewIssue").addEventListener("click", openPrimaryIssue);
     $("btnEnableAll").addEventListener("click", () => callApi("enable_all_protection"));
     $("btnLockIp").addEventListener("click", () => callApi("toggle_ip_monitor", !state.data.config.monitored_probe_ip));
@@ -966,7 +1105,7 @@
       if (!target) {
         const confirmed = await showConfirm(
           "关闭防火墙断网锁？",
-          "关闭 Kill Switch 后，若 Clash Verge TUN 意外崩溃或关闭，Claude 可能会通过物理网卡直接暴露真实 IP。\n\n确定关闭防直连规则吗？",
+          "关闭防火墙断网锁后，若代理软件 TUN 意外崩溃或关闭，Claude 可能会通过物理网卡直接暴露真实 IP。\n\n确定关闭防直连规则吗？",
           "确认关闭"
         );
         if (!confirmed) {
@@ -981,6 +1120,7 @@
     $("swWebrtc").addEventListener("change", (ev) => callApi("toggle_webrtc", ev.target.checked));
     $("swIpv6").addEventListener("change", (ev) => callApi("toggle_ipv6", ev.target.checked));
     $("btnKillClaude").addEventListener("click", () => callApi("kill_claude_app"));
+    $("btnLaunchClaude").addEventListener("click", () => callApi("launch_claude_app"));
     $("swAlertSound").addEventListener("change", (ev) => callApi("toggle_alert_sound", ev.target.checked));
     $("swAutoKill").addEventListener("change", (ev) => callApi("toggle_auto_kill_claude", ev.target.checked));
     $("swAutostart").addEventListener("change", (ev) => callApi("toggle_autostart", ev.target.checked));
@@ -1008,8 +1148,10 @@
 
     $("btnRescue").addEventListener("click", async () => {
       const confirmed = await showConfirm(
-        "执行紧急网络恢复 (Rescue)",
-        "将删除 Claude Guard 的断网锁规则，并按备份恢复 DNS、WebRTC、IPv6 和时区。\n\n未完成的恢复项目会保留备份，可在日志中查看详情。",
+        "执行紧急网络恢复",
+        state.data?.platform === "macos"
+          ? "将按备份恢复 DNS、IPv6 和时区，并移除本应用的过滤配置。若已安装 WebRTC 描述文件，请在系统设置中移除它。"
+          : "将删除 Claude Guard 的断网锁规则，并按备份恢复 DNS、WebRTC、IPv6 和时区。\n\n未完成的恢复项目会保留备份，可在日志中查看详情。",
         "立即恢复"
       );
       if (confirmed) await callApi("run_rescue");
@@ -1075,7 +1217,7 @@
     $("btnQuit").addEventListener("click", async () => {
       const confirmed = await showConfirm(
         "彻底退出 Claude Guard？",
-        "退出后托盘状态灯与 60 秒后台漂移监控将停止（已写入的防火墙规则仍保持生效，除非执行 Rescue）。",
+        "退出后托盘状态灯与 60 秒后台漂移监控将停止（已写入的防火墙规则仍保持生效，除非执行紧急恢复）。",
         "退出程序"
       );
       if (confirmed) await callApi("quit_app");
@@ -1110,14 +1252,14 @@
     } catch {
       // The first scan can still populate the window if the initial state request fails.
     }
-    await callApi("run_doctor");
+    if (!state.data) await callApi("run_doctor");
   }
 
   bindEvents();
   initTooltips();
   flashMascot("greeting", "你好，开始守护", 3800);
   resetMascotIdleTimer();
-  if (window.pywebview && window.pywebview.api) {
+  if (window.pywebview?.api?.get_initial_state) {
     bootstrap();
   } else {
     window.addEventListener("pywebviewready", bootstrap, { once: true });

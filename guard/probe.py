@@ -9,10 +9,11 @@ import ctypes
 import re
 import winreg
 from ctypes import wintypes
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List
 
-from .config import FIREWALL_PROFILE_KEYS
-from .sysutil import PHYSICAL_ADAPTER_FILTER, run_ps_json
+from .config import CLASH_VERGE_CORES, FIREWALL_PROFILE_KEYS
+from .proxy_clients import active_proxy_processes
+from .sysutil import CLAUDE_DESKTOP_FILTER, PHYSICAL_ADAPTER_FILTER, run_ps_json
 
 TH32CS_SNAPPROCESS = 0x00000002
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
@@ -68,6 +69,7 @@ class _IP_ADAPTER_ADDRESSES_MIN(ctypes.Structure):
         ("Mtu", wintypes.DWORD),
         ("IfType", wintypes.DWORD),
         ("OperStatus", ctypes.c_int),
+        ("Ipv6IfIndex", wintypes.DWORD),
     ]
 
 
@@ -92,51 +94,73 @@ _iphlpapi.GetAdaptersAddresses.argtypes = [
 _iphlpapi.GetAdaptersAddresses.restype = wintypes.ULONG
 
 
-def _fast_list_process_names() -> set[str]:
+def _fast_list_process_names() -> tuple[set[str], set[int]]:
     """纯 Win32 Toolhelp 快照读取运行中进程名（~2ms，零子进程）。"""
     names: set[str] = set()
+    claude = set()
     snap = _kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if not snap or snap == INVALID_HANDLE_VALUE:
-        return names
+        return names, claude
     try:
         entry = _PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
         if _kernel32.Process32FirstW(snap, ctypes.byref(entry)):
             while True:
                 if entry.szExeFile:
-                    names.add(entry.szExeFile.lower())
+                    name = entry.szExeFile.lower()
+                    names.add(name)
+                    if name == "claude.exe":
+                        claude.add(entry.th32ProcessID)
                 if not _kernel32.Process32NextW(snap, ctypes.byref(entry)):
                     break
     finally:
         _kernel32.CloseHandle(snap)
-    return names
+    return names, claude
 
 
-def _fast_check_tun_up() -> Tuple[bool, List[str]]:
-    """纯 Win32 GetAdaptersAddresses 检查主流代理 TUN 虚拟网卡在线状态（~2ms，零子进程）。"""
+def _adapter_snapshot() -> tuple[dict[int, str], frozenset]:
+    """一次遍历同时获得在线隧道及网卡状态，不采集 IP 地址。"""
     buf_len = wintypes.ULONG(32768)
     for _ in range(3):
         buf = ctypes.create_string_buffer(buf_len.value)
         rc = _iphlpapi.GetAdaptersAddresses(0, GAA_FLAG_FAST_MINIMAL, None, buf, ctypes.byref(buf_len))
         if rc == 0:
-            up_names: List[str] = []
+            interfaces = {}
+            states = set()
             ptr = ctypes.addressof(buf)
             while ptr:
                 node = _IP_ADAPTER_ADDRESSES_MIN.from_address(ptr)
                 fname = node.FriendlyName or ""
                 desc = node.Description or ""
+                states.add((node.IfIndex, fname, node.OperStatus))
                 if (
                     node.IfType != IF_TYPE_SOFTWARE_LOOPBACK
                     and not (_TUN_EXCLUDE_RE.search(fname) or _TUN_EXCLUDE_RE.search(desc))
                     and (_TUN_NAME_RE.search(fname) or _TUN_DESC_RE.search(desc))
                     and node.OperStatus == IF_OPER_STATUS_UP
                 ):
-                    up_names.append(fname or desc)
+                    for index in (node.IfIndex, node.Ipv6IfIndex):
+                        if index:
+                            interfaces[index] = fname or desc
                 ptr = node.Next
-            return len(up_names) > 0, up_names
+            return interfaces, frozenset(states)
         if rc != ERROR_BUFFER_OVERFLOW:
             break
-    return False, []
+    raise OSError(rc, "无法枚举网络接口")
+
+
+def active_tuns() -> dict[int, str]:
+    return _adapter_snapshot()[0]
+
+
+def _firewall_rule_stamp() -> int | None:
+    # 本地规则键的修改时间只用于提前复核。生效判断始终以 ActiveStore 为准。
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules") as key:
+            return winreg.QueryInfoKey(key)[2]
+    except OSError:
+        return None
 
 
 def _fast_read_firewall_disabled_hint() -> List[str]:
@@ -160,13 +184,19 @@ def _fast_read_firewall_disabled_hint() -> List[str]:
 
 def probe_fast_local_health() -> Dict[str, Any]:
     """超轻量纯 Win32 本地健康快检（~5ms，零 PowerShell，零外网请求），供 3 秒实时哨兵使用。"""
-    procs = _fast_list_process_names()
-    mihomo_running = "verge-mihomo.exe" in procs or "verge-mihomo-alpha.exe" in procs
-    tun_up, tun_names = _fast_check_tun_up()
+    from .routes import tun_route_verified
+
+    procs, claude = _fast_list_process_names()
+    interfaces, states = _adapter_snapshot()
     return {
-        "mihomo_running": mihomo_running,
-        "tun_up": tun_up,
-        "tun_names": tun_names,
+        "interfaces": states,
+        "rule_stamp": _firewall_rule_stamp(),
+        "proxy_processes": active_proxy_processes(procs),
+        "mihomo_running": not procs.isdisjoint(CLASH_VERGE_CORES),
+        "tun_up": bool(interfaces),
+        "tun_names": list(interfaces.values()),
+        "route_ok": tun_route_verified(interfaces),
+        "claude_pids": claude,
         "fw_disabled_hint": _fast_read_firewall_disabled_hint(),
     }
 
@@ -213,24 +243,39 @@ def check_old_hklm_run() -> bool:
 def probe_system_snapshot() -> Dict[str, Any]:
     """单次 PowerShell 采集网卡、DNS、进程并补充旧服务状态。
 
-    注意：Claude 进程统计严格限定为用户交互会话（SessionId > 0）且进程名为 `claude`，
-    避免将 WindowsApps 安装的 Session-0 后台服务（如 CoworkVMService / cowork-svc.exe）
-    误报为「运行中的 Claude 客户端」。
+    仅统计当前交互会话的桌面端安装路径，排除后台服务与命令行工具。
     """
     old_svc = read_old_service()
     ps = (
         "$ErrorActionPreference='SilentlyContinue';"
-        "$rawProcs = @(Get-Process);"
+        "try { $rawProcs = @(Get-Process -ErrorAction Stop);"
+        "$allNet = @(Get-NetAdapter -ErrorAction Stop) } catch {"
+        "  [Console]::Error.WriteLine($_.Exception.Message); exit 1 };"
         "$procs = @($rawProcs | ForEach-Object { $_.ProcessName + '.exe' } | Select-Object -Unique);"
-        "$claudeProcs = @($rawProcs | Where-Object { "
-        "  $_.SessionId -gt 0 -and $_.ProcessName -match '^claude$' "
-        "}).Count;"
-        "$allNet = @(Get-NetAdapter);"
+        f"$desktop = @($rawProcs | Where-Object {{ {CLAUDE_DESKTOP_FILTER} }});"
+        "$claudeProcs = $desktop.Count;"
+        "$apps = @($desktop | Select-Object -ExpandProperty Path -Unique);"
         "$tuns = @($allNet | Where-Object { "
-        f"  ($_.Name -match '{_TUN_NAME_PATTERN}' -or $_.InterfaceDescription -match '{_TUN_DESC_PATTERN}') -and "
+        f"  -not $_.HardwareInterface -and ($_.Name -match '{_TUN_NAME_PATTERN}' -or $_.InterfaceDescription -match '{_TUN_DESC_PATTERN}') -and "
         f"  ($_.Name -notmatch '{_TUN_EXCLUDE_PATTERN}' -and $_.InterfaceDescription -notmatch '{_TUN_EXCLUDE_PATTERN}') "
-        "} | ForEach-Object { [pscustomobject]@{ name=[string]$_.Name; status=[string]$_.Status; desc=[string]$_.InterfaceDescription } });"
+        "} | ForEach-Object { [pscustomobject]@{ index=$_.ifIndex; name=[string]$_.Name; status=[string]$_.Status; desc=[string]$_.InterfaceDescription } });"
         f"$phys = @($allNet | Where-Object {{ {PHYSICAL_ADAPTER_FILTER} }});"
+        "$connections = @();"
+        "if ($claudeProcs) { try {"
+        "  $owners = @{}; foreach ($p in $desktop) { $owners[$p.Id] = $true };"
+        "  $byAddr = @{};"
+        "  foreach ($a in (Get-NetIPAddress -ErrorAction Stop)) {"
+        "    $byAddr[$a.IPAddress] = if ($a.InterfaceIndex -in $phys.ifIndex) { 'physical' }"
+        "      elseif ($a.InterfaceIndex -in $tuns.index) { 'tun' } else { 'other' }"
+        "  };"
+        "  $connections = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object {"
+        "    $_.State -eq 'Established' -and $owners[[int]$_.OwningProcess]"
+        "  } | ForEach-Object { [pscustomobject]@{remote=$_.RemoteAddress;kind=$byAddr[$_.LocalAddress]} });"
+        "} catch { $connections = $null };"
+        "try {"
+        "  $udp = @(Get-NetUDPEndpoint -ErrorAction Stop | Where-Object { $owners[[int]$_.OwningProcess] } |"
+        "    ForEach-Object { if ($byAddr[$_.LocalAddress]) { $byAddr[$_.LocalAddress] } else { 'other' } });"
+        "} catch { $udp = $null } };"
         "$ipv6 = @($phys | ForEach-Object { "
         "  $b = Get-NetAdapterBinding -Name ([WildcardPattern]::Escape($_.Name)) -ComponentID ms_tcpip6; "
         "  $enabled = if ($null -ne $b -and $null -ne $b.Enabled) { [bool]$b.Enabled }; "
@@ -240,7 +285,8 @@ def probe_system_snapshot() -> Dict[str, Any]:
         "  $d = Get-DnsClientServerAddress -InterfaceAlias $_.Name -AddressFamily IPv4; "
         "  [pscustomobject]@{ name=[string]$_.Name; status=[string]$_.Status; servers=@($d.ServerAddresses) } "
         "});"
-        "[pscustomobject]@{ procs=$procs; claude_procs=$claudeProcs; tuns=$tuns; ipv6=$ipv6; dns=$dns } | ConvertTo-Json -Depth 4 -Compress"
+        "[pscustomobject]@{ procs=$procs; claude_procs=$claudeProcs; desktop_paths=$apps; connections=$connections;"
+        " udp=$udp; tuns=$tuns; ipv6=$ipv6; dns=$dns } | ConvertTo-Json -Depth 4 -Compress"
     )
     ok, data, error = run_ps_json(ps, timeout=12)
     base: Dict[str, Any] = data if (ok and isinstance(data, dict)) else {

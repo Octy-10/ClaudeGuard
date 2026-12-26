@@ -23,6 +23,7 @@ class PuritySignal:
 class PurityReport:
     checked_at: str
     elapsed_ms: int
+    path: str = ""
     ip: str = ""
     asn: str = ""
     as_org: str = ""

@@ -21,6 +21,8 @@ WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPA
 WM_NULL = 0x0000
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
+WM_POWERBROADCAST = 0x0218
+PBT_APMRESUMEAUTOMATIC = 0x0012
 WM_USER = 0x0400
 WM_TRAYICON = WM_USER + 20
 WM_LBUTTONUP = 0x0202
@@ -354,10 +356,12 @@ class SystemTrayIcon:
         tooltip: str,
         on_open: Callable[[], None],
         menu_items: List[Tuple[Optional[str], Optional[Callable[[], None]]]],
+        on_resume: Optional[Callable[[], None]] = None,
     ) -> None:
         self._base_tooltip = tooltip[:127]
         self._tooltip = self._base_tooltip
         self._on_open = on_open
+        self._on_resume = on_resume
         self._menu_items = list(menu_items)
         self._hwnd: Optional[wintypes.HWND] = None
         self._icons: Dict[str, wintypes.HICON] = {}
@@ -461,6 +465,10 @@ class SystemTrayIcon:
             if ev == WM_RBUTTONUP:
                 self._show_popup_menu(hwnd)
                 return 0
+        elif msg == WM_POWERBROADCAST and wparam == PBT_APMRESUMEAUTOMATIC:
+            if self._on_resume:
+                self._on_resume()
+            return 1
         elif msg == WM_DESTROY:
             user32.PostQuitMessage(0)
             return 0

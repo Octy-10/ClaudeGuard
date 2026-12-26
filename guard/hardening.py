@@ -13,9 +13,9 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .adapters import disable_physical_ipv6, lock_physical_dns, restore_physical_dns, restore_physical_ipv6
-from .config import IANA_TO_WINDOWS_TZ, load_backup, save_backup
+from .config import IANA_TO_WINDOWS_TZ, format_timezone_zh, load_backup, save_backup
 from .firewall import disable_killswitch
-from .sysutil import is_admin, run_cmd, run_ps_json
+from .sysutil import CLAUDE_DESKTOP_FILTER, is_admin, run_cmd, run_ps_json
 
 
 @dataclass
@@ -149,6 +149,10 @@ def _policy_value(key: Tuple[str, str]) -> str:
     return str(entry[1]) if entry else ""
 
 
+def _webrtc_value_zh(value: str) -> str:
+    return "已禁用非代理 UDP" if value == "disable_non_proxied_udp" else (value or "未设置")
+
+
 def get_webrtc_policy_state() -> WebRtcPolicyState:
     chrome = _policy_value(_CHROME)
     edge = _policy_value(_EDGE)
@@ -163,13 +167,18 @@ def get_webrtc_policy_state() -> WebRtcPolicyState:
             firefox = "已锁定" if firefox_ok else "WebRTC 首选项未全部锁定"
         except (OSError, ValueError):
             firefox = "读取失败"
+    edge_detail = (
+        "已禁用非代理 UDP（含本地地址）"
+        if edge == "disable_non_proxied_udp" and edge_local == "disable_non_proxied_udp"
+        else f"出站={_webrtc_value_zh(edge)}，本地={_webrtc_value_zh(edge_local)}"
+    )
     return WebRtcPolicyState(
         chrome_ok=chrome == "disable_non_proxied_udp",
         edge_ok=edge == "disable_non_proxied_udp",
         firefox_ok=firefox_ok,
         details={
-            "Chrome": chrome or "未设置",
-            "Edge": f"IPHandling={edge or '未设置'}, Localhost={edge_local or '未设置'}",
+            "Chrome": _webrtc_value_zh(chrome),
+            "Edge": edge_detail,
             "Firefox": firefox,
         },
         firefox_required=firefox_required,
@@ -255,7 +264,7 @@ def _set_timezone(target: str) -> Tuple[bool, str]:
         return False, error or out or f"时区修改失败（退出码 {rc}）"
     if get_current_windows_timezone() != target:
         return False, "时区回读验证失败"
-    return True, f"系统时区已设为 {target}"
+    return True, f"系统时区已设为 {format_timezone_zh(target)}"
 
 
 def align_timezone_to_iana(iana_tz: str) -> Tuple[bool, str]:
@@ -263,12 +272,12 @@ def align_timezone_to_iana(iana_tz: str) -> Tuple[bool, str]:
         return False, "修改时区需要管理员权限"
     target = IANA_TO_WINDOWS_TZ.get(iana_tz)
     if not target:
-        return False, f"未收录 IANA 时区 {iana_tz} 的 Windows 映射"
+        return False, f"未收录时区 {format_timezone_zh(iana_tz)} 的 Windows 映射"
     current = get_current_windows_timezone()
     if current == "未知":
         return False, "无法读取原时区"
     if current == target:
-        return True, f"系统时区已是 {target}"
+        return True, f"系统时区已是 {format_timezone_zh(target)}"
     backup = load_backup()
     if not backup.original_timezone:
         backup.original_timezone = current
@@ -283,7 +292,11 @@ def restore_timezone() -> Tuple[bool, str]:
     if not backup.original_timezone:
         return True, "当前没有由 Claude Guard 记录的时区改动"
     target = backup.original_timezone
-    ok, message = (True, f"系统时区已是 {target}") if get_current_windows_timezone() == target else _set_timezone(target)
+    ok, message = (
+        (True, f"系统时区已是 {format_timezone_zh(target)}")
+        if get_current_windows_timezone() == target
+        else _set_timezone(target)
+    )
     if ok:
         backup.original_timezone = None
         save_backup(backup)
@@ -294,28 +307,31 @@ def kill_claude_desktop() -> Tuple[bool, str]:
     """按 Anthropic 代码签名精确匹配并安全结束用户会话中运行中的 Claude 客户端进程（排除 Session-0 后台服务）。"""
     ps = (
         "$ErrorActionPreference='SilentlyContinue';"
-        "$killed = @();"
-        "$procs = @(Get-Process | Where-Object { $_.SessionId -gt 0 -and $_.ProcessName -match '^claude$' -and $_.Path });"
+        "$failed = 0; $killed = 0;"
+        f"$procs = @(Get-Process | Where-Object {{ {CLAUDE_DESKTOP_FILTER} }});"
         "foreach ($p in $procs) {"
-        "  $sig = Get-AuthenticodeSignature -FilePath $p.Path;"
-        "  $subj = if ($sig -and $sig.SignerCertificate) { [string]$sig.SignerCertificate.Subject } else { '' };"
-        "  if ($subj -match 'Anthropic' -or $p.Path -match 'AnthropicClaude|WindowsApps\\\\Claude_|\\\\\\.local\\\\bin\\\\claude\\.exe$') {"
-        "    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue;"
-        "    $killed += ($p.ProcessName + ' (PID ' + $p.Id + ')');"
-        "  }"
+        "  if ($p.HasExited) { continue };"
+        "  try {"
+        "    $sig = Get-AuthenticodeSignature -LiteralPath $p.Path -ErrorAction Stop;"
+        "    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(?:^|, )CN=\"?Anthropic(?:,? PBC)?\"?(?:,|$)') {"
+        "      $failed++; continue"
+        "    };"
+        "    Stop-Process -InputObject $p -Force -ErrorAction Stop;"
+        "    if (-not $p.WaitForExit(1000)) { $failed++; continue };"
+        "    $killed++"
+        "  } catch { $failed++ }"
         "}"
-        "[pscustomobject]@{ count=$killed.Count; items=$killed } | ConvertTo-Json -Compress"
+        "[pscustomobject]@{ count=$killed; failed=$failed } | ConvertTo-Json -Compress"
     )
     ok, data, err = run_ps_json(ps, timeout=15)
-    if not ok:
+    if not ok or not isinstance(data, dict):
         return False, f"检索 Claude 进程失败: {err}"
-    count = int(data.get("count", 0)) if isinstance(data, dict) else 0
+    count = data["count"]
+    if data["failed"]:
+        return False, f"Claude 桌面端已结束 {count} 个进程，签名验证或关闭失败 {data['failed']} 个，请手动核实。"
     if count == 0:
         return True, "当前未检测到运行中的 Anthropic Claude 桌面端进程"
-    items = data.get("items") or []
-    if isinstance(items, str):
-        items = [items]
-    return True, f"已按 Anthropic 签名安全结束 {count} 个 Claude 桌面端进程（{', '.join(items[:4])}）"
+    return True, f"已按 Anthropic 签名安全结束 {count} 个 Claude 桌面端进程"
 
 
 
@@ -390,7 +406,7 @@ def set_autostart_enabled(enable: bool) -> Tuple[bool, str]:
 
 def run_rescue() -> list[StepResult]:
     return run_steps([
-        ("防火墙 Kill Switch", disable_killswitch),
+        ("防火墙断网锁", disable_killswitch),
         ("物理网卡 DNS", restore_physical_dns),
         ("浏览器 WebRTC 策略", clear_webrtc_policies),
         ("物理网卡 IPv6", restore_physical_ipv6),

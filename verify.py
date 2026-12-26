@@ -69,7 +69,7 @@ class ClaudeGuardTests(unittest.TestCase):
 
     def test_05_concurrent_doctor_snapshot_evaluation(self) -> None:
         from guard.config import GuardConfig
-        from guard.doctor import CheckItem, ExitInfo, run_doctor
+        from guard.doctor import CheckItem, ExitInfo, PROBE_PATH, run_doctor
         from guard.firewall import KillSwitchStatus
         from guard.hardening import WebRtcPolicyState
 
@@ -84,6 +84,8 @@ class ClaudeGuardTests(unittest.TestCase):
         fake_rtc = WebRtcPolicyState(True, True, True, {"Chrome": "ok", "Edge": "ok", "Firefox": "ok"})
 
         with mock.patch("guard.doctor._probe_system_snapshot", return_value=fake_snapshot), \
+             mock.patch("guard.doctor.tun_route_verified", return_value=True), \
+             mock.patch("guard.doctor.CLASH_VERGE_RUNTIME_YAML", Path(__file__)), \
              mock.patch("guard.doctor._probe_ipv6_egress", return_value=""), \
              mock.patch("guard.doctor._audit_clash_verge_config", return_value=CheckItem("clash", "Clash", "PASS", "合规")), \
              mock.patch("guard.doctor.get_firewall_status", return_value=KillSwitchStatus(True, 3, True, [], ["WLAN"], [], claude_apps=["Claude.exe"])), \
@@ -91,12 +93,12 @@ class ClaudeGuardTests(unittest.TestCase):
              mock.patch("guard.doctor.get_current_windows_timezone", return_value="Pacific Standard Time"), \
              mock.patch("guard.doctor._check_old_hklm_run", return_value=False):
 
-            exit_info = ExitInfo(ip="192.0.2.5", country="United States", country_code="US", timezone="America/Los_Angeles")
+            exit_info = ExitInfo(ip="192.0.2.5", country="United States", country_code="US", timezone="America/Los_Angeles", path=PROBE_PATH)
             with mock.patch("guard.doctor.query_exit_info", return_value=exit_info) as probe:
                 drift = run_doctor(GuardConfig(monitored_probe_ip="192.0.2.2"))
-                self.assertEqual(drift.overall, "yellow")
-                self.assertEqual(next(item.level for item in drift.items if item.id == "exit_ip"), "WARN")
-                probe.assert_called_once_with(17897)
+                self.assertEqual(drift.overall, "red")
+                self.assertEqual(next(item.level for item in drift.items if item.id == "exit_ip"), "FAIL")
+                probe.assert_called_once_with(17897, PROBE_PATH)
                 report = run_doctor(GuardConfig(monitored_probe_ip="192.0.2.5"))
                 self.assertEqual(report.overall, "green")
                 self.assertTrue(report.states.dns_locked)
@@ -123,7 +125,7 @@ class ClaudeGuardTests(unittest.TestCase):
 
         script_res = bridge.get_override_script()
         self.assertTrue(script_res["ok"])
-        self.assertIn("Guard-Probe", script_res["content"])
+        self.assertIn("PROCESS-NAME,claude.exe,", script_res["content"])
         self.assertNotIn("Claude-Lock", script_res["content"])
 
     def test_07_batch_files_use_strict_crlf(self) -> None:
@@ -169,15 +171,25 @@ class ClaudeGuardTests(unittest.TestCase):
         def simulate(command, **kwargs):
             fixture = (
                 "function Get-Process {"
-                "[pscustomobject]@{ProcessName='claude';SessionId=0};"
-                "[pscustomobject]@{ProcessName='claude';SessionId=1};"
+                "[pscustomobject]@{ProcessName='claude';SessionId=0;Path='C:\\AnthropicClaude\\claude.exe'};"
+                "[pscustomobject]@{ProcessName='claude';Id=991;SessionId=1;Path='C:\\AnthropicClaude\\claude.exe'};"
+                "[pscustomobject]@{ProcessName='claude';SessionId=2;Path='C:\\AnthropicClaude\\claude.exe'};"
+                "[pscustomobject]@{ProcessName='claude';SessionId=1;Path='C:\\.local\\bin\\claude.exe'};"
                 "[pscustomobject]@{ProcessName='cowork-svc';SessionId=0}"
-                "}; function Get-NetAdapter {};"
+                "}; function Get-NetAdapter { [pscustomobject]@{Name='Wintun';ifIndex=8;Status='Up'} };"
+                "function Get-NetIPAddress { [pscustomobject]@{IPAddress='192.0.2.2';InterfaceIndex=8} };"
+                "function Get-NetTCPConnection { [pscustomobject]@{OwningProcess=991;LocalAddress='192.0.2.2';RemoteAddress='1.1.1.1';State='Established'} };"
+                "function Get-NetUDPEndpoint { [pscustomobject]@{OwningProcess=991;LocalAddress='192.0.2.2'};"
+                "[pscustomobject]@{OwningProcess=992;LocalAddress='0.0.0.0'} };"
             )
-            return run_ps_json(fixture + command, **kwargs)
+            return run_ps_json(fixture + command.replace("[Diagnostics.Process]::GetCurrentProcess().SessionId", "1"), **kwargs)
 
         with mock.patch("guard.probe.run_ps_json", side_effect=simulate):
-            self.assertEqual(probe_system_snapshot()["claude_procs"], 1)
+            snapshot = probe_system_snapshot()
+            self.assertEqual(snapshot["claude_procs"], 1)
+            self.assertEqual(snapshot["desktop_paths"], [r"C:\AnthropicClaude\claude.exe"])
+            self.assertEqual(snapshot["udp"], ["tun"])
+            self.assertEqual(snapshot["connections"], [{"kind": "tun", "remote": "1.1.1.1"}])
 
     def test_11_fast_local_health_win32_is_sub_100ms(self) -> None:
         import time
@@ -209,9 +221,9 @@ class ClaudeGuardTests(unittest.TestCase):
 
         with mock.patch("guard.bridge.play_alert_beep") as m_beep, \
              mock.patch("guard.bridge.kill_claude_desktop", return_value=(True, "已按 Anthropic 签名安全结束 1 个 Claude 桌面端进程")) as m_kill:
-            bridge._handle_critical_alert("告警", "TUN 断开", "sig1")
+            bridge._handle_critical_alert("告警", "TUN 断开", "sig1", running=True)
             # 相同签名二次触发应去重，不重复响铃/弹窗
-            bridge._handle_critical_alert("告警", "TUN 断开", "sig1")
+            bridge._handle_critical_alert("告警", "TUN 断开", "sig1", running=False)
             m_beep.assert_called_once()
             m_kill.assert_called_once()
             self.assertEqual(len(notified), 2)  # 告警通知 + 自动熔断通知

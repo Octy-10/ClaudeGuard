@@ -16,6 +16,28 @@ from guard import adapters, bridge, clash_config, config, doctor, firewall, hard
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_close_desktop_excludes_cli_and_reports_stop_failures(self):
+        from guard.sysutil import run_ps_json
+
+        def simulate(script, **kwargs):
+            fixture = (
+                "function Get-Process {"
+                "foreach ($item in @('AnthropicClaude\\app-1','Programs\\claude','.local\\bin','AnthropicClaude\\app-2')) {"
+                "[pscustomobject]@{Id=++$i;ProcessName='claude';SessionId=1;"
+                "Path=('C:\\' + $item + '\\claude.exe')} | Add-Member ScriptMethod WaitForExit { $true } -PassThru } };"
+                "function Get-AuthenticodeSignature {"
+                "[pscustomobject]@{Status='Valid';SignerCertificate=@{Subject='CN=Anthropic, PBC'}} };"
+                "function Stop-Process {param($InputObject,$Id,[switch]$Force) "
+                "if ($InputObject.Id -eq 2 -or $Id -eq 2) {throw 'denied'} };"
+            )
+            return run_ps_json(fixture + script.replace("[Diagnostics.Process]::GetCurrentProcess().SessionId", "1"), **kwargs)
+
+        with patch.object(hardening, "run_ps_json", side_effect=simulate):
+            ok, message = hardening.kill_claude_desktop()
+        self.assertFalse(ok)
+        self.assertIn("已结束 2", message)
+        self.assertIn("失败 1", message)
+
     def test_blank_backup_does_not_write_adapters_timezone_or_policies(self):
         with (
             patch.object(adapters, "is_admin", return_value=True),
@@ -24,6 +46,7 @@ class RecoveryTests(unittest.TestCase):
             patch.object(hardening, "is_admin", return_value=True),
             patch.object(hardening, "load_backup", return_value=config.SystemBackup()),
             patch.object(hardening, "disable_killswitch", return_value=(True, "removed")),
+            patch.object(hardening, "set_autostart_enabled", return_value=(True, "disabled")) as autostart,
             patch.object(hardening, "run_cmd") as command,
             patch.object(hardening, "_set_policy") as registry,
         ):
@@ -31,6 +54,7 @@ class RecoveryTests(unittest.TestCase):
         powershell.assert_not_called()
         command.assert_not_called()
         registry.assert_not_called()
+        autostart.assert_called_once_with(False)
 
     def test_restore_removes_only_verified_backups(self):
         backup = config.SystemBackup(
@@ -336,6 +360,7 @@ console.log(vm.runInNewContext(wrapped, { baseInput, aiInput }));
             result = bridge.GuardBridge().check_ip_purity()
             self.assertTrue(result["ok"])
             self.assertEqual(result["purity"]["ip"], "192.0.2.5")
+            self.assertEqual(result["purity"]["path"], doctor.PROBE_PATH)
             self.assertEqual(result["purity"]["risk_level"], "low")
             ip_score.assert_called_once_with(port)
             ip_info.assert_called_once_with(port)
@@ -535,7 +560,7 @@ class LifecycleTests(unittest.TestCase):
                     results = pool.map(config.save_config, [config.GuardConfig(monitored_probe_ip=ip) for ip in baseline])
                     list(results)
                 self.assertIn(config.load_config().monitored_probe_ip, baseline)
-            self.assertEqual(len(set(replacements)), 2)
+            self.assertEqual(len(set(replacements)), 4)  # 主配置和恢复副本分别原子写入
 
     def test_system_change_lock_excludes_other_writers(self):
         from guard import sysutil

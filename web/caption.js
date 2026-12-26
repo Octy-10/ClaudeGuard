@@ -27,19 +27,39 @@
     });
   }
 
+  let isMaximized = false;
   function setMaximized(active) {
+    isMaximized = Boolean(active);
     const label = active ? "还原窗口" : "最大化";
     maximize.title = label;
     maximize.setAttribute("aria-label", label);
     document.getElementById("maximizeGlyph").setAttribute("d", active
       ? "M1.5 3.5h7v7h-7z M3.5 1.5h7v7"
       : "M1.5 1.5h9v9h-9z");
+    document.documentElement.dataset.maximized = isMaximized ? "true" : "false";
   }
   async function send(action) {
     const dispatch = window.pywebview?.api?.window_command;
     if (dispatch) setMaximized(await dispatch(action));
   }
   window.syncCaption = () => send("state");
+
+  const resizeHandles = document.getElementById("resizeHandles");
+  if (resizeHandles) {
+    resizeHandles.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || isMaximized) return;
+      const handle = event.target.closest?.("[data-resize]");
+      if (!handle) return;
+      event.preventDefault();
+      event.stopPropagation();
+      window.pywebview?.api?.window_resize?.(handle.dataset.resize);
+    });
+    resizeHandles.addEventListener("mousedown", (event) => {
+      if (event.button !== 0 || !event.target.closest?.("[data-resize]")) return;
+      event.preventDefault();
+      event.stopPropagation();
+    });
+  }
   window.addEventListener("pywebviewready", () => {
     window.syncCaption();
     window.pywebview?.api?.set_theme_frame?.(document.documentElement.dataset.theme === "dark");

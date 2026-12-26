@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import time
 from dataclasses import asdict, dataclass, field
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -18,7 +20,10 @@ CONFIG_FILE = STATE_DIR / "config.json"
 BACKUP_FILE = STATE_DIR / "backup.json"
 
 # Clash Verge Rev 默认配置路径
-CLASH_VERGE_DIR = Path(os.environ.get("APPDATA", "")) / "io.github.clash-verge-rev.clash-verge-rev"
+CLASH_VERGE_DIR = (
+    Path.home() / "Library" / "Application Support" if sys.platform == "darwin"
+    else Path(os.environ.get("APPDATA", ""))
+) / "io.github.clash-verge-rev.clash-verge-rev"
 CLASH_VERGE_RUNTIME_YAML = CLASH_VERGE_DIR / "clash-verge.yaml"
 
 # 断网锁使用的 Anthropic 已知 IP 段。
@@ -79,11 +84,27 @@ PROXY_CLIENT_FAMILIES: Dict[str, str] = {
     "protonvpnservice.exe": "protonvpn",
 }
 
+CLASH_VERGE_PROCESSES: frozenset[str] = frozenset(
+    proc for proc, fam in PROXY_CLIENT_FAMILIES.items() if fam == "clash-verge"
+)
+CLASH_VERGE_CORES = CLASH_VERGE_PROCESSES - {"clash-verge.exe"}
+
 PROXY_CORE_EXECUTABLES: Dict[str, str] = {
     "mihomo.exe": "core:mihomo",
     "v2ray.exe": "core:v2ray",
     "xray.exe": "core:xray",
     "sing-box.exe": "core:sing-box",
+}
+
+# 各代理客户端家族在 TUN / 混合模式下合法拉起的配套内核进程，不视为多代理冲突
+PROXY_FAMILY_ALLOWED_CORES: Dict[str, set[str]] = {
+    "v2rayn": {"xray.exe", "v2ray.exe", "sing-box.exe", "mihomo.exe"},
+    "nekobox": {"sing-box.exe", "xray.exe", "v2ray.exe"},
+    "hiddify": {"sing-box.exe"},
+    "mihomo-party": {"mihomo.exe"},
+    "flclash": {"mihomo.exe"},
+    "clash-nyanpasu": {"mihomo.exe"},
+    "cfw": {"mihomo.exe"},
 }
 
 # 游戏加速器与已知旧版残留（始终视为路由/规则冲突风险）
@@ -136,6 +157,126 @@ IANA_TO_WINDOWS_TZ: Dict[str, str] = {
     "Etc/UTC": "UTC",
 }
 
+WINDOWS_TZ_ZH: Dict[str, str] = {
+    "China Standard Time": "北京时间 (UTC+8)",
+    "Taipei Standard Time": "中国台北时间 (UTC+8)",
+    "Singapore Standard Time": "新加坡时间 (UTC+8)",
+    "Tokyo Standard Time": "日本东京时间 (UTC+9)",
+    "Korea Standard Time": "韩国首尔时间 (UTC+9)",
+    "Pacific Standard Time": "美国太平洋时间 (UTC-8)",
+    "Mountain Standard Time": "美国山地时间 (UTC-7)",
+    "US Mountain Standard Time": "美国亚利桑那时间 (UTC-7)",
+    "Central Standard Time": "美国中部时间 (UTC-6)",
+    "Eastern Standard Time": "美国东部时间 (UTC-5)",
+    "Alaskan Standard Time": "美国阿拉斯加时间 (UTC-9)",
+    "Hawaiian Standard Time": "美国夏威夷时间 (UTC-10)",
+    "GMT Standard Time": "英国伦敦时间 (UTC+0)",
+    "Romance Standard Time": "法国巴黎时间 (UTC+1)",
+    "W. Europe Standard Time": "中欧西部时间 (UTC+1)",
+    "Central European Standard Time": "中欧时间 (UTC+1)",
+    "SE Asia Standard Time": "东南亚时间 (UTC+7)",
+    "AUS Eastern Standard Time": "澳大利亚东部时间 (UTC+10)",
+    "India Standard Time": "印度标准时间 (UTC+5:30)",
+    "Russian Standard Time": "莫斯科时间 (UTC+3)",
+    "Turkey Standard Time": "土耳其时间 (UTC+3)",
+    "Arabian Standard Time": "阿联酋迪拜时间 (UTC+4)",
+    "E. South America Standard Time": "巴西利亚时间 (UTC-3)",
+    "New Zealand Standard Time": "新西兰时间 (UTC+12)",
+    "Atlantic Standard Time": "大西洋时间 (UTC-4)",
+    "UTC": "协调世界时 (UTC+0)",
+}
+
+IANA_TZ_ZH: Dict[str, str] = {
+    "America/Los_Angeles": "美国太平洋时间 · 洛杉矶 (UTC-8)",
+    "America/Vancouver": "加拿大太平洋时间 · 温哥华 (UTC-8)",
+    "America/Denver": "美国山地时间 · 丹佛 (UTC-7)",
+    "America/Phoenix": "美国亚利桑那时间 · 凤凰城 (UTC-7)",
+    "America/Chicago": "美国中部时间 · 芝加哥 (UTC-6)",
+    "America/New_York": "美国东部时间 · 纽约 (UTC-5)",
+    "America/Toronto": "加拿大东部时间 · 多伦多 (UTC-5)",
+    "America/Detroit": "美国东部时间 · 底特律 (UTC-5)",
+    "America/Anchorage": "美国阿拉斯加时间 (UTC-9)",
+    "Pacific/Honolulu": "美国夏威夷时间 (UTC-10)",
+    "Europe/London": "英国伦敦时间 (UTC+0)",
+    "Europe/Dublin": "爱尔兰都柏林时间 (UTC+0)",
+    "Europe/Paris": "法国巴黎时间 (UTC+1)",
+    "Europe/Berlin": "德国柏林时间 (UTC+1)",
+    "Europe/Amsterdam": "荷兰阿姆斯特丹时间 (UTC+1)",
+    "Europe/Zurich": "瑞士苏黎世时间 (UTC+1)",
+    "Europe/Stockholm": "瑞典斯德哥尔摩时间 (UTC+1)",
+    "Europe/Warsaw": "波兰华沙时间 (UTC+1)",
+    "Europe/Madrid": "西班牙马德里时间 (UTC+1)",
+    "Europe/Rome": "意大利罗马时间 (UTC+1)",
+    "Europe/Vienna": "奥地利维也纳时间 (UTC+1)",
+    "Europe/Helsinki": "芬兰赫尔辛基时间 (UTC+2)",
+    "Asia/Tokyo": "日本东京时间 (UTC+9)",
+    "Asia/Seoul": "韩国首尔时间 (UTC+9)",
+    "Asia/Singapore": "新加坡时间 (UTC+8)",
+    "Asia/Kuala_Lumpur": "马来西亚吉隆坡时间 (UTC+8)",
+    "Asia/Taipei": "中国台北时间 (UTC+8)",
+    "Asia/Shanghai": "北京时间 (UTC+8)",
+    "Asia/Hong_Kong": "中国香港时间 (UTC+8)",
+    "Asia/Ho_Chi_Minh": "越南胡志明时间 (UTC+7)",
+    "Asia/Bangkok": "泰国曼谷时间 (UTC+7)",
+    "Asia/Jakarta": "印度尼西亚雅加达时间 (UTC+7)",
+    "Asia/Manila": "菲律宾马尼拉时间 (UTC+8)",
+    "Asia/Dubai": "阿联酋迪拜时间 (UTC+4)",
+    "Asia/Kolkata": "印度时间 (UTC+5:30)",
+    "Australia/Sydney": "澳大利亚悉尼时间 (UTC+10)",
+    "Australia/Melbourne": "澳大利亚墨尔本时间 (UTC+10)",
+    "Pacific/Auckland": "新西兰奥克兰时间 (UTC+12)",
+    "UTC": "协调世界时 (UTC+0)",
+    "Etc/UTC": "协调世界时 (UTC+0)",
+}
+
+COUNTRY_CODE_ZH: Dict[str, str] = {
+    "US": "美国", "JP": "日本", "SG": "新加坡", "HK": "中国香港", "TW": "中国台湾",
+    "CN": "中国大陆", "GB": "英国", "UK": "英国", "DE": "德国", "FR": "法国",
+    "NL": "荷兰", "CA": "加拿大", "AU": "澳大利亚", "KR": "韩国", "CH": "瑞士",
+    "IE": "爱尔兰", "SE": "瑞典", "NO": "挪威", "FI": "芬兰", "DK": "丹麦",
+    "PL": "波兰", "IT": "意大利", "ES": "西班牙", "AT": "奥地利", "BE": "比利时",
+    "CZ": "捷克", "RO": "罗马尼亚", "PT": "葡萄牙", "LU": "卢森堡", "TR": "土耳其",
+    "RU": "俄罗斯", "UA": "乌克兰", "AE": "阿联酋", "IN": "印度", "VN": "越南",
+    "TH": "泰国", "MY": "马来西亚", "ID": "印度尼西亚", "PH": "菲律宾", "NZ": "新西兰",
+    "BR": "巴西", "MX": "墨西哥", "AR": "阿根廷", "CL": "智利", "ZA": "南非",
+    "IL": "以色列", "IS": "冰岛",
+}
+
+OVERALL_LEVEL_ZH: Dict[str, str] = {"green": "正常", "yellow": "警告", "red": "异常"}
+FIREWALL_PROFILE_ZH: Dict[str, str] = {"Domain": "域网络", "Private": "专用网络", "Public": "公用网络"}
+_IANA_REGION_ZH: Dict[str, str] = {
+    "America/": "美洲/",
+    "Europe/": "欧洲/",
+    "Asia/": "亚洲/",
+    "Australia/": "澳洲/",
+    "Pacific/": "太平洋/",
+    "Africa/": "非洲/",
+}
+
+
+def format_timezone_zh(tz: str) -> str:
+    """将 IANA 或 Windows 时区 ID 格式化为直观中文名称，未收录时保留可读地区名。"""
+    cleaned = str(tz or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned in IANA_TZ_ZH:
+        return IANA_TZ_ZH[cleaned]
+    if cleaned in WINDOWS_TZ_ZH:
+        return WINDOWS_TZ_ZH[cleaned]
+    mapped = IANA_TO_WINDOWS_TZ.get(cleaned, "")
+    if mapped in WINDOWS_TZ_ZH:
+        return WINDOWS_TZ_ZH[mapped]
+    for prefix, zh_prefix in _IANA_REGION_ZH.items():
+        if cleaned.startswith(prefix):
+            return zh_prefix + cleaned[len(prefix):].replace("_", " ")
+    return cleaned
+
+
+def format_country_zh(country_code: str, fallback: str = "") -> str:
+    """按 ISO 国家/地区代码返回中文名称。"""
+    code = str(country_code or "").strip().upper()
+    return COUNTRY_CODE_ZH.get(code) or str(fallback or "").strip() or str(country_code or "")
+
 
 @dataclass
 class GuardConfig:
@@ -146,6 +287,7 @@ class GuardConfig:
     auto_kill_claude_on_critical: bool = False
     protection_enabled: bool = False
     extra_claude_exes: List[str] = field(default_factory=list)
+    config_warning: str = field(default="", init=False)
 
 
 @dataclass
@@ -161,32 +303,61 @@ def _ensure_state_dir() -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def load_config() -> GuardConfig:
-    _ensure_state_dir()
-    if not CONFIG_FILE.exists():
-        return GuardConfig()
+def _read_config(path: Path) -> GuardConfig:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("配置根节点无效")
+    fields = {f.name for f in GuardConfig.__dataclass_fields__.values() if f.init}
+    cfg = GuardConfig(**{k: v for k, v in raw.items() if k in fields})
+    if not isinstance(cfg.monitored_probe_ip, str):
+        raise ValueError("监控 IP 无效")
+    if cfg.monitored_probe_ip:
+        ip_address(cfg.monitored_probe_ip)
+    if type(cfg.poll_interval_sec) is not int or cfg.poll_interval_sec < 15:
+        cfg.poll_interval_sec = GuardConfig.poll_interval_sec
+    if type(cfg.fast_watch_interval_sec) is not int or not 2 <= cfg.fast_watch_interval_sec <= 15:
+        cfg.fast_watch_interval_sec = GuardConfig.fast_watch_interval_sec
+    if any(type(getattr(cfg, key)) is not bool for key in ("auto_kill_claude_on_critical", "alert_sound", "protection_enabled")):
+        raise ValueError("开关配置无效")
+    if not isinstance(cfg.extra_claude_exes, list) or not all(isinstance(p, str) for p in cfg.extra_claude_exes):
+        raise ValueError("附加路径无效")
+    return cfg
+
+
+def _config_data(cfg: GuardConfig) -> dict:
+    data = asdict(cfg)
+    data.pop("config_warning")
+    return data
+
+
+def load_config(*, seed_snapshot: bool = False) -> GuardConfig:
+    snapshot = CONFIG_FILE.with_suffix(".last-good.json")
     try:
-        raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        valid_keys = {f.name for f in GuardConfig.__dataclass_fields__.values()}
-        filtered = {k: v for k, v in raw.items() if k in valid_keys}
-        cfg = GuardConfig(**filtered)
-        if not isinstance(cfg.monitored_probe_ip, str):
-            cfg.monitored_probe_ip = ""
-        if type(cfg.poll_interval_sec) is not int or cfg.poll_interval_sec < 15:
-            cfg.poll_interval_sec = GuardConfig.poll_interval_sec
-        if type(cfg.fast_watch_interval_sec) is not int or not 2 <= cfg.fast_watch_interval_sec <= 15:
-            cfg.fast_watch_interval_sec = GuardConfig.fast_watch_interval_sec
-        if type(cfg.auto_kill_claude_on_critical) is not bool:
-            cfg.auto_kill_claude_on_critical = False
-        if not isinstance(cfg.extra_claude_exes, list) or not all(isinstance(p, str) for p in cfg.extra_claude_exes):
-            cfg.extra_claude_exes = []
+        cfg = _read_config(CONFIG_FILE)
+    except (OSError, ValueError, RecursionError) as error:
+        if isinstance(error, FileNotFoundError) and not snapshot.exists():
+            return GuardConfig()
+    else:
+        if seed_snapshot and not snapshot.exists():
+            try:
+                _save_json(snapshot, _config_data(cfg))
+            except OSError:
+                cfg.config_warning = "无法备份当前防护配置，请检查配置目录权限。"
         return cfg
-    except Exception:
-        return GuardConfig()
+    try:
+        cfg = _read_config(snapshot)
+        cfg.config_warning = "主配置异常，正在使用上次保存的配置，请核对监控设置。"
+    except (OSError, ValueError, RecursionError):
+        cfg = GuardConfig()
+        cfg.config_warning = "防护配置无法恢复，正在使用默认值，请重新确认监控与联动开关。"
+    return cfg
 
 
 def save_config(cfg: GuardConfig) -> None:
-    _save_json(CONFIG_FILE, asdict(cfg))
+    data = _config_data(cfg)
+    _save_json(CONFIG_FILE, data)
+    _save_json(CONFIG_FILE.with_suffix(".last-good.json"), data)
+    cfg.config_warning = ""
 
 
 def load_backup() -> SystemBackup:

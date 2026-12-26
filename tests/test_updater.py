@@ -52,6 +52,8 @@ class UpdaterTests(unittest.TestCase):
             "https://githubusercontent.com/a.exe",
             "https://github.com@evil.com/a.exe",
             "https://github.com:8443/a.exe",
+            "https://github.com:invalid/a.exe",
+            "https://github.com:65536/a.exe",
             "https://127.0.0.1/a.exe",
             "file:///C:/a.exe",
         ):
@@ -163,7 +165,7 @@ class UpdaterTests(unittest.TestCase):
     def test_replace_script_quotes_unicode_and_includes_rollback(self):
         staged = Path(r"E:\工具\ClaudeGuard.update.tmp")
         target = Path(r"E:\工具\O'Neil\ClaudeGuard-一键配置环境.exe")
-        script = updater.build_replace_ps_script(staged, target, 4321)
+        script = updater.build_replace_ps_script(staged, target, 4321, "a" * 64)
         self.assertIn("O''Neil", script)
         self.assertIn("ClaudeGuard-一键配置环境.exe", script)
         self.assertIn("--handoff", script)
@@ -172,6 +174,18 @@ class UpdaterTests(unittest.TestCase):
         self.assertIn("-LiteralPath $backup", script)
 
     def test_replace_ps_script_executes_cleanly_in_windows_powershell(self):
+        self._simulate_update("[void]$ready.Set(); [pscustomobject]@{HasExited=$false}", b"NEW")
+
+    def test_reverts_when_new_process_exits_before_ui_ready(self):
+        self._simulate_update("[pscustomobject]@{HasExited=$true}", b"OLD")
+
+    def test_reverts_when_new_process_cannot_start(self):
+        self._simulate_update("throw 'cannot start'", b"OLD")
+
+    def test_changed_download_cannot_replace_current_program(self):
+        self._simulate_update("throw 'must not run'", b"OLD", changed=True)
+
+    def _simulate_update(self, launch, expected, changed=False):
         ps_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / r"System32\WindowsPowerShell\v1.0\powershell.exe"
         if not ps_exe.is_file():
             self.skipTest("Windows PowerShell 5.1 not available")
@@ -181,20 +195,21 @@ class UpdaterTests(unittest.TestCase):
             staged = root / updater.STAGED_FILENAME
             backup = Path(f"{target}.old")
             target.write_bytes(b"OLD")
-            staged.write_bytes(b"NEW")
+            staged.write_bytes(b"CHANGED" if changed else b"NEW")
 
-            script = updater.build_replace_ps_script(staged, target, 999999)
-            script = script.replace("Start-Process -FilePath", "Write-Output")
+            script = updater.build_replace_ps_script(staged, target, 999999, hashlib.sha256(b"NEW").hexdigest())
+            script = "function Start-Process { if ($PassThru -or $args -contains '-PassThru') { " + launch + " } }\n" + script
             encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
             proc = subprocess.run(
                 [str(ps_exe), "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=20,
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-            self.assertEqual(target.read_bytes(), b"NEW")
-            self.assertFalse(staged.exists())
+            self.assertEqual(target.read_bytes(), expected)
+            self.assertEqual(staged.exists(), changed)
             self.assertFalse(backup.exists())
 
     def test_bridge_check_update_notifies_badge(self):
@@ -253,3 +268,26 @@ class UpdaterTests(unittest.TestCase):
             icon.set_update_badge(False, "")
             self.assertEqual(notify_mock.call_args.args[1]._obj.hIcon, 10)
             self.assertNotIn("有新版", icon._tooltip)
+
+    def test_detect_local_proxy_port_ignores_stale_clash_yaml_when_clash_not_running(self):
+        from guard import probe
+
+        with (
+            patch.object(probe, "_fast_list_process_names", return_value=({"clash-verge.exe", "v2rayn.exe", "sing-box.exe"}, set())),
+            patch.object(updater, "read_config") as read,
+        ):
+            self.assertIsNone(updater.detect_local_proxy_port())
+            read.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            yaml_path = Path(tmpdir) / "clash-verge.yaml"
+            yaml_path.write_text("mixed-port: 7897\n", encoding="utf-8")
+            with patch.object(updater, "CLASH_VERGE_RUNTIME_YAML", yaml_path):
+                with patch.object(probe, "_fast_list_process_names", return_value=({"v2rayn.exe", "sing-box.exe"}, set())):
+                    self.assertIsNone(updater.detect_local_proxy_port())
+                for proc in ("clash-verge.exe", "verge-mihomo.exe"):
+                    with (
+                        self.subTest(proc=proc),
+                        patch.object(probe, "_fast_list_process_names", return_value=({proc}, set())),
+                    ):
+                        self.assertEqual(updater.detect_local_proxy_port(), 7897)

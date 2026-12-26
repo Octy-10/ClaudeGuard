@@ -8,6 +8,7 @@ import hmac
 import http.client
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -21,11 +22,13 @@ from urllib.parse import urljoin, urlsplit
 from . import __version__
 from .clash_config import PROBE_PORT, read_config
 from .config import CLASH_VERGE_RUNTIME_YAML
+from .proxy_clients import clash_verge_active
 from .net import build_ssl_context
 from .sysutil import CREATE_NO_WINDOW, ps_quote
 
 GITHUB_REPO = "Octy-10/ClaudeGuard"
 MANIFEST_URL = f"https://github.com/{GITHUB_REPO}/releases/latest/download/latest.json"
+MACOS_MANIFEST_URL = f"https://github.com/{GITHUB_REPO}/releases/latest/download/latest-macos.json"
 RELEASES_LATEST_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_ASSET_BYTES = 128 * 1024 * 1024
@@ -84,11 +87,11 @@ def is_allowed_update_url(url: str) -> bool:
         return False
     try:
         parsed = urlsplit(url.strip())
+        if parsed.port not in (None, 443):
+            return False
     except ValueError:
         return False
     if parsed.scheme.lower() != "https" or parsed.username or parsed.password:
-        return False
-    if parsed.port not in (None, 443):
         return False
     host = (parsed.hostname or "").lower()
     if not host:
@@ -104,6 +107,12 @@ def _valid_port(value: Any) -> Optional[int]:
 
 def detect_local_proxy_port() -> Optional[int]:
     """从 Clash Verge 运行时配置探测可用的本地 HTTP/Mixed 代理端口。"""
+    if sys.platform == "win32":
+        from .probe import _fast_list_process_names
+
+        procs_lower, _ = _fast_list_process_names()
+        if not clash_verge_active(procs_lower):
+            return None
     try:
         cfg = read_config(CLASH_VERGE_RUNTIME_YAML)
     except Exception:
@@ -270,6 +279,39 @@ def check_for_update(current_version: str = __version__, timeout: float = 10.0) 
         )
 
 
+def check_for_macos_update(current_version: str = __version__, timeout: float = 10.0) -> UpdateInfo:
+    """只接受当前 CPU 对应的已发布安装包。macOS Installer 负责安装和验证。"""
+    arch = platform.machine()
+    checked_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def read_manifest(_conn: http.client.HTTPSConnection, response: http.client.HTTPResponse) -> dict:
+        raw = response.read(MAX_MANIFEST_BYTES + 1)
+        if len(raw) > MAX_MANIFEST_BYTES:
+            raise ValueError("macOS 更新清单体积超出限制")
+        return json.loads(raw)
+
+    try:
+        if arch not in {"arm64", "x86_64"}:
+            raise ValueError("未知的 macOS 处理器架构")
+        manifest = _fetch_with_fallback(MACOS_MANIFEST_URL, timeout=timeout, reader=read_manifest)
+        version = manifest["version"]
+        if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version, flags=re.ASCII):
+            raise ValueError("macOS 更新版本无效")
+        asset = f"ClaudeGuard-macOS-{arch}.pkg"
+        sha256 = manifest["assets"][arch]["sha256"]
+        if not isinstance(sha256, str) or not _SHA256_RE.fullmatch(sha256):
+            raise ValueError("macOS 安装包校验值无效")
+        base = f"https://github.com/{GITHUB_REPO}/releases"
+        return UpdateInfo(
+            current_version=current_version, latest_version=version, available=is_newer_version(version, current_version),
+            asset=asset, sha256=sha256, download_url=f"{base}/download/v{version}/{asset}",
+            release_url=f"{base}/tag/v{version}", can_self_update=True, checked_at=checked_at,
+            notes="下载已签名的 macOS 安装包，退出 Claude Guard 后使用系统安装器更新。",
+        )
+    except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException) as exc:
+        return UpdateInfo(current_version=current_version, checked_at=checked_at, error=f"无法获取 macOS 发布信息：{exc}")
+
+
 def download_update(
     info: UpdateInfo,
     dest_dir: Path,
@@ -329,68 +371,82 @@ def download_update(
         raise
 
 
-def cleanup_update_artifacts(exe_path: Optional[Path] = None) -> None:
-    """清理上一次自更新残留的 .old 备份与临时下载文件。"""
-    target = exe_path
-    if target is None:
-        if not getattr(sys, "frozen", False):
-            return
-        target = Path(sys.executable)
-    try:
-        resolved = target.resolve()
-        for leftover in (Path(f"{resolved}.old"), resolved.parent / STAGED_FILENAME):
-            leftover.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
-def build_replace_ps_script(staged_exe: Path, target_exe: Path, pid: int) -> str:
-    """生成等待旧进程退出、备份覆盖并带 --handoff 重启新版的 PowerShell 脚本。"""
-    staged_q = ps_quote(str(staged_exe))
-    target_q = ps_quote(str(target_exe))
-    backup_q = ps_quote(f"{target_exe}.old")
-    work_dir_q = ps_quote(str(target_exe.parent))
+def build_replace_ps_script(staged_exe: Path, target_exe: Path, pid: int, expected_sha256: str) -> str:
+    """仅在新版确认界面就绪后提交替换。进程仍存活时保留备份，避免覆盖运行中的程序。"""
     return (
-        "$ErrorActionPreference = 'Stop'\n"
         f"$targetPid = {int(pid)}\n"
-        f"$staged = {staged_q}\n"
-        f"$target = {target_q}\n"
-        f"$backup = {backup_q}\n"
-        f"$workDir = {work_dir_q}\n"
-        "for ($i = 0; $i -lt 60; $i++) {\n"
-        "    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }\n"
-        "    Start-Sleep -Milliseconds 500\n"
-        "}\n"
-        "$replaced = $false\n"
-        "for ($j = 0; $j -lt 30; $j++) {\n"
-        "    try {\n"
-        "        if (Test-Path -LiteralPath $backup) {\n"
-        "            Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue\n"
-        "        }\n"
-        "        if (Test-Path -LiteralPath $target) {\n"
-        "            Move-Item -LiteralPath $target -Destination $backup -Force\n"
-        "        }\n"
-        "        Move-Item -LiteralPath $staged -Destination $target -Force\n"
-        "        if (Test-Path -LiteralPath $backup) {\n"
-        "            Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue\n"
-        "        }\n"
-        "        $replaced = $true\n"
-        "        break\n"
-        "    } catch {\n"
-        "        if ((-not (Test-Path -LiteralPath $target)) -and (Test-Path -LiteralPath $backup)) {\n"
-        "            Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue\n"
-        "        }\n"
-        "        Start-Sleep -Milliseconds 500\n"
-        "    }\n"
-        "}\n"
-        "if ($replaced -and (Test-Path -LiteralPath $target)) {\n"
-        "    Start-Process -FilePath $target -ArgumentList '--handoff' -WorkingDirectory $workDir\n"
-        "}\n"
+        f"$staged = {ps_quote(str(staged_exe))}\n"
+        f"$target = {ps_quote(str(target_exe))}\n"
+        f"$backup = {ps_quote(f'{target_exe}.old')}\n"
+        f"$workDir = {ps_quote(str(target_exe.parent))}\n"
+        f"$expected = {ps_quote(expected_sha256)}\n"
+        + r"""
+$ErrorActionPreference = 'Stop'
+for ($i = 0; $i -lt 120; $i++) {
+    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 500
+}
+if (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) { return }
+function Start-Original {
+    Start-Process -FilePath $target -ArgumentList '--handoff' -WorkingDirectory $workDir
+}
+try {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($staged)
+    try {
+        $digest = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+    if ($digest -ne $expected) {
+        throw 'Staged file changed'
+    }
+    $eventName = 'Local\ClaudeGuardReady_' + [guid]::NewGuid().ToString('N')
+    $ready = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $eventName)
+    for ($i = 0; $i -lt 30; $i++) {
+        if (Test-Path -LiteralPath $backup) { throw 'Unconfirmed backup exists' }
+        try {
+            [IO.File]::Replace($staged, $target, $backup)
+            break
+        } catch {
+            if ($i -eq 29) { throw }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+} catch {
+    Start-Original
+    return
+}
+$proc = $null
+try {
+    $env:CLAUDE_GUARD_READY = $eventName
+    $proc = Start-Process -FilePath $target -ArgumentList '--handoff' -WorkingDirectory $workDir -PassThru
+    for ($i = 0; $i -lt 300; $i++) {
+        if ($ready.WaitOne(250)) {
+            Remove-Item -LiteralPath $backup -Force
+            return
+        }
+        if ($proc.HasExited) { break }
+    }
+} catch {
+    if ($proc) { throw }
+} finally {
+    $ready.Dispose()
+    Remove-Item Env:CLAUDE_GUARD_READY -ErrorAction SilentlyContinue
+}
+if (-not $proc -or $proc.HasExited) {
+    [IO.File]::Replace($backup, $target, $staged)
+    Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+    Start-Original
+}
+"""
     )
 
 
 def apply_update_and_restart(
     staged_exe: Path,
+    expected_sha256: str,
     target_exe: Optional[Path] = None,
     pid: Optional[int] = None,
 ) -> tuple[bool, str]:
@@ -409,7 +465,11 @@ def apply_update_and_restart(
     except OSError:
         return False, "当前目录无写入权限，请以管理员身份运行或前往 GitHub 手动下载"
 
-    script = build_replace_ps_script(staged, target, os.getpid() if pid is None else pid)
+    if Path(f"{target}.old").exists():
+        return False, "上次更新备份仍在，请确认当前版本可用后移走 .old 文件"
+    if not _SHA256_RE.fullmatch(expected_sha256):
+        return False, "更新包校验信息无效"
+    script = build_replace_ps_script(staged, target, os.getpid() if pid is None else pid, expected_sha256)
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     ps_exe = os.path.join(
         os.environ.get("SystemRoot", r"C:\Windows"),

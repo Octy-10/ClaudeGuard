@@ -141,6 +141,22 @@ button:focus-visible, summary:focus-visible, input:focus-visible + .slider, .hel
 }
 
 .caption-controls { display: flex; gap: 3px; }
+body[data-platform="macos"] .caption-controls,
+body[data-platform="macos"][data-mac-installed="false"] :is([data-ctrl="auto_kill"], [data-ctrl="autostart"], .local-tools .row-actions, .local-tools .help) { display: none; }
+.platform-note { color: var(--muted); font-size: 12px; margin: 0; line-height: 1.6; }
+.resize-handles { position: fixed; inset: 0; pointer-events: none; z-index: 9999; }
+:root[data-maximized="true"] .resize-handles,
+body[data-platform="macos"] .resize-handles,
+body:has(dialog[open]) .resize-handles { display: none; }
+.resize-handle { position: fixed; pointer-events: auto; user-select: none; touch-action: none; }
+.resize-handle[data-resize="top"] { top: 0; left: 9px; right: 9px; height: 5px; cursor: ns-resize; }
+.resize-handle[data-resize="bottom"] { bottom: 0; left: 9px; right: 9px; height: 5px; cursor: ns-resize; }
+.resize-handle[data-resize="left"] { left: 0; top: 9px; bottom: 9px; width: 5px; cursor: ew-resize; }
+.resize-handle[data-resize="right"] { right: 0; top: 9px; bottom: 9px; width: 5px; cursor: ew-resize; }
+.resize-handle[data-resize="top-left"] { top: 0; left: 0; width: 9px; height: 9px; z-index: 10000; cursor: nwse-resize; }
+.resize-handle[data-resize="bottom-right"] { bottom: 0; right: 0; width: 9px; height: 9px; z-index: 10000; cursor: nwse-resize; }
+.resize-handle[data-resize="top-right"] { top: 0; right: 0; width: 9px; height: 9px; z-index: 10000; cursor: nesw-resize; }
+.resize-handle[data-resize="bottom-left"] { bottom: 0; left: 0; width: 9px; height: 9px; z-index: 10000; cursor: nesw-resize; }
 .caption-controls button,
 .theme-toggle,
 .tool-menu summary {
@@ -1191,7 +1207,13 @@ body[data-scan="checking"] .hero-claude-bg {
 }
 
 /* ---------- 基线诊断列表 ---------- */
+#diagnostics .panel-head { flex-wrap: wrap; }
+.diagnostic-actions { display: flex; gap: 8px; }
+#diagnostics .btn { padding: 6px 12px; white-space: nowrap; }
 #checkList { padding: 4px 20px 10px; }
+.check-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.repair-item { margin-left: 12px; }
+.check-detail { grid-column: 1 / -1; }
 .check-item + .check-item,
 .log-entry + .log-entry { border-top: 1px dashed var(--line-dashed); }
 
@@ -1216,7 +1238,7 @@ button.check-row:hover .check-name { text-decoration: underline; text-underline-
 .level-PASS { background: var(--success-wash); color: var(--lime-ink); }
 .level-WARN { background: var(--warning-wash); color: var(--warning); }
 .level-FAIL { background: var(--vermilion); color: #ffffff; }
-.level-UNKNOWN { background: var(--raised); color: var(--muted); }
+.level-UNKNOWN, .level-INFO { background: var(--raised); color: var(--muted); }
 
 .check-summary, .check-detail, .log-msg { overflow-wrap: anywhere; font-size: 12.5px; }
 .check-summary, .check-detail { color: var(--muted); }

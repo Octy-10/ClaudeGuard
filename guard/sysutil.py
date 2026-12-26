@@ -18,16 +18,22 @@ CREATE_NO_WINDOW = 0x08000000
 ERROR_ALREADY_EXISTS = 183
 SINGLE_INSTANCE_MUTEX = "Local\\ClaudeGuard_SingleInstance_v1"
 SYSTEM_CHANGE_MUTEX = "Global\\ClaudeGuard_SystemChanges_v1"
+CLAUDE_DESKTOP_FILTER = (
+    "$_.ProcessName -eq 'claude' -and $_.SessionId -gt 0 -and "
+    "$_.SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId -and "
+    r"$_.Path -match '\\(AnthropicClaude|Programs\\claude|WindowsApps\\Claude_[^\\]+)\\(?:[^\\]+\\)*claude\.exe$'"
+)
 PHYSICAL_ADAPTER_FILTER = (
     "$_.HardwareInterface -eq $true -and "
     "$_.InterfaceDescription -notmatch 'Mihomo|Wintun|Meta Tunnel|sing-tun|WireGuard|TAP-Windows|Loopback'"
 )
 
-_kernel32_err = ctypes.WinDLL("kernel32", use_last_error=True)
-_kernel32_err.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
-_kernel32_err.CreateMutexW.restype = wintypes.HANDLE
-_kernel32_err.CloseHandle.argtypes = [wintypes.HANDLE]
-_kernel32_err.CloseHandle.restype = wintypes.BOOL
+if sys.platform == "win32":
+    _kernel32_err = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32_err.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    _kernel32_err.CreateMutexW.restype = wintypes.HANDLE
+    _kernel32_err.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32_err.CloseHandle.restype = wintypes.BOOL
 
 
 class SingleInstanceLock:
@@ -205,17 +211,11 @@ def discover_claude_executables(extra_paths: Optional[List[str]] = None) -> List
         user_home / ".local" / "share" / "claude",
     ]
 
-    win_apps = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "WindowsApps"
-    roots = [(root, False) for root in search_roots]
-    try:
-        roots.extend((root, True) for root in win_apps.glob("Claude_*"))
-    except OSError:
-        pass
     # A bounded refresh also catches changes below the root directory.
     refresh_period = int(time.monotonic() // 300)
-    for root, store_package in roots:
+    for root in search_roots:
         try:
-            candidates.extend(_scan_claude_root(root, root.stat().st_mtime_ns, refresh_period, store_package))
+            candidates.extend(_scan_claude_root(root, root.stat().st_mtime_ns, refresh_period, False))
         except OSError:
             continue
 
